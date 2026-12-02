@@ -61,3 +61,4 @@ export const benchReport = (text: string) => invoke("bench_report", { text });
 export const audioTestTone = () => invoke("audio_test_tone");
 export const audioRefresh = () => invoke("audio_refresh");
 export const vstRescan = (force: boolean) => invoke("vst_rescan", { force });
+export const vstOpenGui = () => invoke("vst_open_gui");

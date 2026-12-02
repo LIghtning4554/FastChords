@@ -38,7 +38,10 @@ pub fn run() {
             let cache_path = app.path().app_config_dir()?.join("vst-cache.json");
             let vst_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             vst::rescan(em.clone(), cache_path.clone(), settings.vst_scan_dirs.clone(), false, vst_busy.clone());
-            let audio = audio::spawn(em.clone());
+            let state_dir = app.path().app_config_dir()?.join("vst-state");
+            let gui_app = app.handle().clone();
+            let on_retire: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || vst::gui::close(&gui_app));
+            let audio = audio::spawn(em.clone(), state_dir, on_retire);
             audio.send(audio::AudioCmd::Configure(settings.audio_cfg()));
             let hub = midi::MidiHub::start(em.clone(), tx.clone(), audio.midi_slot.clone(), settings.last_device.clone(), settings.channel);
             #[cfg(debug_assertions)]
@@ -55,14 +58,23 @@ pub fn run() {
             commands::audio_test_tone,
             commands::audio_refresh,
             commands::vst_rescan,
+            commands::vst_open_gui,
             commands::app_ready,
             commands::perf_sample,
             commands::get_flags,
             commands::bench_run,
             commands::bench_report
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running ChordLive");
+        .build(tauri::generate_context!())
+        .expect("error while building ChordLive")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                // Persist the instrument's current sound so it comes back next time.
+                let (tx, rx) = std::sync::mpsc::channel();
+                app.state::<commands::AppState>().audio.send(audio::AudioCmd::SaveState(Some(tx)));
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+            }
+        });
 }
 
 /// Debug-only visual self-test: CHORDLIVE_DEMO=1 plays a few chords through the real pipeline.

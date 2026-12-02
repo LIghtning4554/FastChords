@@ -1,5 +1,5 @@
 import { open } from "@tauri-apps/plugin-dialog";
-import { type AudioDevice, type AudioStatus, type PluginInfo, type Settings, audioRefresh, audioTestTone, vstRescan } from "../ipc";
+import { type AudioDevice, type AudioStatus, type PluginInfo, type Settings, audioRefresh, audioTestTone, vstOpenGui, vstRescan } from "../ipc";
 
 const KEYS = ["C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B", "Cm", "C#m", "Dm", "Ebm", "Em", "Fm", "F#m", "Gm", "G#m", "Am", "Bbm", "Bm"];
 
@@ -71,6 +71,7 @@ export class SettingsPanel {
     }
     {
       const r = this.row("");
+      r.classList.add("wrap");
       const mk = (label: string, fn: () => void) => {
         const b = document.createElement("button");
         b.className = "btn small";
@@ -78,6 +79,7 @@ export class SettingsPanel {
         b.onclick = fn;
         r.appendChild(b);
       };
+      mk("Open plugin window", () => void vstOpenGui().catch((e) => (this.vstStatus.textContent = String(e))));
       mk("Rescan", () => void vstRescan(true));
       mk("Add folder…", async () => {
         const dir = await open({ directory: true, title: "Folder containing .vst3 plugins" });

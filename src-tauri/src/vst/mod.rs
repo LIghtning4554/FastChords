@@ -1,5 +1,6 @@
 //! VST3 instrument hosting.
 pub mod module;
+pub mod gui;
 pub mod host;
 pub mod scan;
 pub mod stream;

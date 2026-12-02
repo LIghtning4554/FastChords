@@ -7,7 +7,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::{c_char, c_void};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
 use vst3::{Class, ComPtr, ComWrapper, Interface};
@@ -224,6 +224,75 @@ const CTRLS: usize = 130; // VST3 controller numbers 0..=129 (128 = aftertouch, 
 const NO_PARAM: u32 = u32::MAX;
 const MAX_EVENTS: usize = 512;
 
+/// Control-side view of a loaded plugin (state, GUI). Must be dropped **before** the [`Instrument`] is retired.
+pub struct PluginHandle {
+    pub controller: Option<ComPtr<IEditController>>,
+    pub component: ComPtr<IComponent>,
+    pub separate_controller: bool,
+    pub name: String,
+    /// Keeps the library loaded while the control side holds COM pointers.
+    pub _module: Arc<Module>,
+}
+unsafe impl Send for PluginHandle {}
+unsafe impl Sync for PluginHandle {}
+
+const STATE_MAGIC: &[u8; 4] = b"CLS1";
+
+fn read_stream(f: impl FnOnce(*mut IBStream) -> tresult) -> Option<Vec<u8>> {
+    let st = MemStream::new(Vec::new());
+    let p = st.as_com_ref::<IBStream>()?.as_ptr();
+    if f(p) == kResultOk {
+        Some(st.bytes())
+    } else {
+        None
+    }
+}
+
+impl PluginHandle {
+    /// Serialize processor + controller state (as saved by the plugin itself).
+    pub fn save_state(&self) -> Option<Vec<u8>> {
+        let comp = unsafe { read_stream(|p| self.component.getState(p))? };
+        let ctrl = match (&self.controller, self.separate_controller) {
+            (Some(c), true) => unsafe { read_stream(|p| c.getState(p)) }.unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let mut out = STATE_MAGIC.to_vec();
+        out.extend((comp.len() as u32).to_le_bytes());
+        out.extend(comp);
+        out.extend((ctrl.len() as u32).to_le_bytes());
+        out.extend(ctrl);
+        Some(out)
+    }
+}
+
+fn split_state(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = bytes.strip_prefix(STATE_MAGIC)?;
+    let n = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+    let comp = rest.get(4..4 + n)?;
+    let rest = &rest[4 + n..];
+    let m = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+    Some((comp, rest.get(4..4 + m)?))
+}
+
+fn restore_state(component: &ComPtr<IComponent>, controller: Option<&ComPtr<IEditController>>, separate: bool, bytes: &[u8]) {
+    let Some((comp, ctrl)) = split_state(bytes) else { return };
+    unsafe {
+        let st = MemStream::new(comp.to_vec());
+        let Some(r) = st.as_com_ref::<IBStream>() else { return };
+        component.setState(r.as_ptr());
+        if let Some(c) = controller {
+            st.rewind();
+            c.setComponentState(r.as_ptr());
+            if separate && !ctrl.is_empty() {
+                let cs = MemStream::new(ctrl.to_vec());
+                if let Some(cr) = cs.as_com_ref::<IBStream>() {
+                    c.setState(cr.as_ptr());
+                }
+            }
+        }
+    }
+}
+
 pub struct Instrument {
     // Fields drop in declaration order: COM objects first, the module (library) last.
     controller: Option<ComPtr<IEditController>>,
@@ -247,7 +316,7 @@ pub struct Instrument {
     sample_rate: f64,
     position: i64,
     pub name: String,
-    _module: Module,
+    module: Arc<Module>,
 }
 
 // The instrument is created on a control thread and then used only by the audio thread.
@@ -283,9 +352,9 @@ unsafe fn create<I: Interface>(module: &Module, cid: &[c_char; 16]) -> Result<Co
 }
 
 impl Instrument {
-    pub fn load(path: &Path, cid_hex: &str, sample_rate: f64, max_block: usize) -> Result<Instrument, String> {
+    pub fn load(path: &Path, cid_hex: &str, sample_rate: f64, max_block: usize, state: Option<&[u8]>) -> Result<Instrument, String> {
         let cid = tuid_from_hex(cid_hex).ok_or("bad class id")?;
-        let module = Module::load(path)?;
+        let module = Arc::new(Module::load(path)?);
         let name = module
             .classes(path)
             .into_iter()
@@ -356,6 +425,10 @@ impl Instrument {
                 }
             }
 
+            if let Some(bytes) = state {
+                restore_state(&component, controller.as_ref(), separate, bytes);
+            }
+
             // Buses: stereo main output (or whatever the plugin insists on), event input.
             let mut arr: SpeakerArrangement = SpeakerArr::kStereo;
             let _ = processor.setBusArrangements(std::ptr::null_mut(), 0, &mut arr, 1);
@@ -401,8 +474,18 @@ impl Instrument {
                 sample_rate,
                 position: 0,
                 name,
-                _module: module,
+                module,
             })
+        }
+    }
+
+    pub fn handle(&self) -> PluginHandle {
+        PluginHandle {
+            controller: self.controller.clone(),
+            component: self.component.clone(),
+            separate_controller: self.separate_controller,
+            name: self.name.clone(),
+            _module: self.module.clone(),
         }
     }
 
@@ -555,6 +638,9 @@ mod tests {
     use super::*;
     use crate::vst::{module::is_instrument, scan};
 
+    /// Plugins keep process-global state; load them one test at a time.
+    static PLUGIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn find(name: &str) -> Option<(std::path::PathBuf, String)> {
         let mut mods = Vec::new();
         for d in scan::default_dirs() {
@@ -578,12 +664,13 @@ mod tests {
 
     #[test]
     fn all_notes_off_silences_the_instrument() {
+        let _guard = PLUGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((path, cid)) = find("Nekobi") else {
             eprintln!("skipped: Nekobi not installed");
             return;
         };
         let run = |release: bool| {
-            let mut inst = Instrument::load(&path, &cid, 48000.0, 512).unwrap();
+            let mut inst = Instrument::load(&path, &cid, 48000.0, 512, None).unwrap();
             assert!(inst.mapped_controllers() > 0, "plugin should expose MIDI CC mapping");
             let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
             inst.process(&[MidiMsg::NoteOn { ch: 0, note: 48, vel: 100 }], &mut l, &mut r);
@@ -608,15 +695,57 @@ mod tests {
         assert!(released < 0.001, "CC123 must silence it ({released})");
     }
 
+    /// Edit a parameter the way the plugin GUI does, save, reload from the saved bytes: value must survive.
+    #[test]
+    fn state_round_trips_through_save_and_load() {
+        let _guard = PLUGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((path, cid)) = find("Kars") else {
+            eprintln!("skipped: Kars not installed");
+            return;
+        };
+        let mut a = Instrument::load(&path, &cid, 48000.0, 512, None).unwrap();
+        let ha = a.handle();
+        let ctrl = ha.controller.clone().expect("controller");
+        let (id, before) = unsafe {
+            let mut found = None;
+            for i in 0..ctrl.getParameterCount() {
+                let mut info: ParameterInfo = std::mem::zeroed();
+                ctrl.getParameterInfo(i, &mut info);
+                if info.flags & ParameterInfo_::ParameterFlags_::kCanAutomate as i32 != 0 && info.flags & ParameterInfo_::ParameterFlags_::kIsReadOnly as i32 == 0 && info.stepCount == 0 {
+                    found = Some((info.id, ctrl.getParamNormalized(info.id)));
+                    break;
+                }
+            }
+            found.expect("an automatable continuous parameter")
+        };
+        let target = if before > 0.5 { 0.1 } else { 0.9 };
+        unsafe { a.handler.performEdit(id, target) };
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        a.process(&[], &mut l, &mut r); // applies the edit to the processor
+        let state = ha.save_state().expect("state");
+        assert!(state.len() > 8);
+        drop(ctrl);
+        drop(ha);
+        drop(a);
+
+        let b = Instrument::load(&path, &cid, 48000.0, 512, Some(&state)).unwrap();
+        let hb = b.handle();
+        let got = unsafe { hb.controller.as_ref().unwrap().getParamNormalized(id) };
+        assert!((got - target).abs() < 0.02, "restored {got}, wanted {target} (was {before})");
+        assert!(split_state(&state).is_some());
+        assert!(split_state(b"junk").is_none());
+    }
+
     #[test]
     fn real_instruments_make_sound_offline() {
+        let _guard = PLUGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut tested = 0;
         for name in ["Kars", "Nekobi"] {
             let Some((path, cid)) = find(name) else {
                 eprintln!("skipped {name}: not installed");
                 continue;
             };
-            let mut inst = Instrument::load(&path, &cid, 48000.0, 512).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut inst = Instrument::load(&path, &cid, 48000.0, 512, None).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(inst.name, name);
             let silent = peak_after_note(&mut inst, 20, false);
             assert!(silent < 1e-4, "{name}: silent without notes ({silent})");

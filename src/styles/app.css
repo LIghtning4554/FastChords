@@ -91,3 +91,4 @@ body.compact .panel { top: 8px; }
 .panel h3 { margin: 12px 0 2px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--dim); }
 .hint.err { color: #ff6b6b; }
 .row select { max-width: 190px; }
+.row.wrap { flex-wrap: wrap; justify-content: flex-start; }

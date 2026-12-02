@@ -168,3 +168,9 @@ pub fn vst_rescan(state: State<AppState>, force: bool) {
     let dirs = state.settings.lock().unwrap().vst_scan_dirs.clone();
     crate::vst::rescan(state.em.clone(), state.cache_path.clone(), dirs, force, state.vst_busy.clone());
 }
+
+/// Open the instrument's own editor window (preset browser, knobs). Async so the UI thread stays free.
+#[tauri::command]
+pub async fn vst_open_gui(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    crate::vst::gui::open(&app, &state.audio.plugin)
+}

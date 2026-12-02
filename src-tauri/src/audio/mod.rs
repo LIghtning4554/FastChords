@@ -3,7 +3,8 @@
 //! The cpal `Stream` is `!Send`, so a dedicated thread owns it and is driven by [`AudioCmd`]s. The thread blocks on
 //! `recv`, so nothing runs while audio is disabled. The render callback never allocates or locks.
 use crate::midi::parser::MidiMsg;
-use crate::vst::host::Instrument;
+use crate::vst::host::{Instrument, PluginHandle};
+use std::path::{Path, PathBuf};
 use crate::pipeline::{Emitter, Event};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedBufferSize};
@@ -45,6 +46,8 @@ pub struct AudioCfg {
 
 pub enum AudioCmd {
     Configure(AudioCfg),
+    /// Persist the plugin's current state (sound/preset); replies when done.
+    SaveState(Option<Sender<()>>),
     /// Short A4 beep to verify the output path.
     Tone,
     /// Re-list devices and re-send status.
@@ -57,10 +60,14 @@ pub enum AudioCmd {
 /// Slot the MIDI callback pushes into; `None` while the audio engine is stopped.
 pub type MidiSlot = Arc<Mutex<Option<Producer<MidiMsg>>>>;
 
+/// Control-side handle of the loaded plugin (state, GUI). Cleared before the instrument is retired.
+pub type SharedHandle = Arc<Mutex<Option<PluginHandle>>>;
+
 #[derive(Clone)]
 pub struct AudioHandle {
     tx: Sender<AudioCmd>,
     pub midi_slot: MidiSlot,
+    pub plugin: SharedHandle,
 }
 
 impl AudioHandle {
@@ -151,10 +158,31 @@ pub fn all_notes_off(slot: &MidiSlot) {
     }
 }
 
-pub fn spawn(em: Emitter) -> AudioHandle {
+fn state_file(dir: &Path, cid: &str) -> PathBuf {
+    dir.join(format!("{}.bin", cid.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>()))
+}
+
+fn save_state(plugin: &SharedHandle, dir: &Path, key: &Option<(String, String)>) {
+    let (Some((_, cid)), Ok(g)) = (key, plugin.lock()) else { return };
+    if let Some(bytes) = g.as_ref().and_then(|h| h.save_state()) {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(state_file(dir, cid), bytes);
+        crate::dlog!("plugin state saved ({} bytes)", state_file(dir, cid).metadata().map_or(0, |m| m.len()));
+    }
+}
+
+/// Close the plugin window, save state and drop the control handle, so the instrument can be torn down safely.
+fn retire(plugin: &SharedHandle, dir: &Path, key: &Option<(String, String)>, on_retire: &Arc<dyn Fn() + Send + Sync>) {
+    on_retire();
+    save_state(plugin, dir, key);
+    plugin.lock().unwrap().take();
+}
+
+pub fn spawn(em: Emitter, state_dir: PathBuf, on_retire: Arc<dyn Fn() + Send + Sync>) -> AudioHandle {
     let (tx, rx) = mpsc::channel::<AudioCmd>();
     let slot: MidiSlot = Arc::new(Mutex::new(None));
-    let handle = AudioHandle { tx: tx.clone(), midi_slot: slot.clone() };
+    let plugin: SharedHandle = Arc::new(Mutex::new(None));
+    let handle = AudioHandle { tx: tx.clone(), midi_slot: slot.clone(), plugin: plugin.clone() };
     std::thread::Builder::new()
         .name("audio-ctl".into())
         .spawn(move || {
@@ -196,6 +224,7 @@ pub fn spawn(em: Emitter) -> AudioHandle {
                         };
                         let had_stream = stream.is_some();
                         if restart || (!cfg.enabled && had_stream) {
+                            retire(&plugin, &state_dir, &loaded_key, &on_retire);
                             stream = None;
                             *slot.lock().unwrap() = None;
                             crate::dlog!("audio stopped");
@@ -218,6 +247,7 @@ pub fn spawn(em: Emitter) -> AudioHandle {
                         // (Re)load or unload the instrument to match the selection.
                         if stream.is_some() {
                             if cfg.instrument != loaded_key {
+                                retire(&plugin, &state_dir, &loaded_key, &on_retire);
                                 match cfg.instrument.clone() {
                                     None => {
                                         handoff.unload.store(true, Ordering::Relaxed);
@@ -229,11 +259,12 @@ pub fn spawn(em: Emitter) -> AudioHandle {
                                         loading = true;
                                         emit_status(&em, &stream, &shared, &last_error, &inst_name, &inst_error, loading);
                                         let sr = stream.as_ref().map_or(48000, |s| s.1.sample_rate) as f64;
-                                        match Instrument::load(std::path::Path::new(&path), &cid, sr, MAX_BLOCK) {
+                                        match Instrument::load(std::path::Path::new(&path), &cid, sr, MAX_BLOCK, std::fs::read(state_file(&state_dir, &cid)).ok().as_deref()) {
                                             Ok(i) => {
                                                 crate::dlog!("instrument loaded: {} ({} MIDI controllers mapped)", i.name, i.mapped_controllers());
                                                 inst_name = Some(i.name.clone());
                                                 inst_error = None;
+                                                *plugin.lock().unwrap() = Some(i.handle());
                                                 *handoff.incoming.lock().unwrap() = Some(Box::new(i));
                                                 loaded_key = cfg.instrument.clone();
                                             }
@@ -264,8 +295,16 @@ pub fn spawn(em: Emitter) -> AudioHandle {
                         em.emit(Event::AudioDevices { devices: list_devices() });
                         announce = true;
                     }
+                    Some(AudioCmd::SaveState(reply)) => {
+                        save_state(&plugin, &state_dir, &loaded_key);
+                        if let Some(r) = reply {
+                            let _ = r.send(());
+                        }
+                    }
                     Some(AudioCmd::Failed(e)) => {
                         // Device unplugged / stream error: stop cleanly and tell the UI.
+                        retire(&plugin, &state_dir, &loaded_key, &on_retire);
+                        loaded_key = None;
                         stream = None;
                         *slot.lock().unwrap() = None;
                         last_error = Some(e);

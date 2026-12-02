@@ -49,6 +49,9 @@ pub struct Module {
 
 type GetFactory = unsafe extern "system" fn() -> *mut IPluginFactory;
 
+unsafe impl Send for Module {}
+unsafe impl Sync for Module {}
+
 impl Module {
     pub fn load(path: &Path) -> Result<Module, String> {
         let bin = module_binary(path).ok_or_else(|| format!("no loadable binary in {}", path.display()))?;
