@@ -17,6 +17,8 @@ pub struct AppState {
     pub audio: AudioHandle,
     pub settings: Mutex<Settings>,
     pub settings_path: PathBuf,
+    pub cache_path: PathBuf,
+    pub vst_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub t0: Instant,
     pub startup_us: Mutex<Option<u64>>,
 }
@@ -34,6 +36,7 @@ pub fn subscribe(state: State<AppState>, on_event: Channel<Event>) -> Snapshot {
     state.em.set(on_event);
     let _ = state.tx.send(Msg::Resync);
     state.audio.send(AudioCmd::Refresh);
+    state.em.emit(crate::vst::cached_event(&state.cache_path));
     let (devices, status) = state.hub.snapshot();
     Snapshot { settings: state.settings.lock().unwrap().clone(), devices, status }
 }
@@ -152,4 +155,11 @@ pub fn audio_test_tone(state: State<AppState>) {
 #[tauri::command]
 pub fn audio_refresh(state: State<AppState>) {
     state.audio.send(AudioCmd::Refresh);
+}
+
+/// Re-scan VST3 folders (changed plugins only unless `force`).
+#[tauri::command]
+pub fn vst_rescan(state: State<AppState>, force: bool) {
+    let dirs = state.settings.lock().unwrap().vst_scan_dirs.clone();
+    crate::vst::rescan(state.em.clone(), state.cache_path.clone(), dirs, force, state.vst_busy.clone());
 }

@@ -28,6 +28,7 @@ pub enum Event {
         error: Option<String>,
     },
     AudioDevices { devices: Vec<crate::audio::AudioDeviceInfo> },
+    Vst { scanning: bool, progress: Option<String>, plugins: Vec<crate::vst::module::PluginInfo> },
 }
 
 #[derive(Clone, Default)]

@@ -1,4 +1,5 @@
-import { type AudioDevice, type AudioStatus, type Settings, audioRefresh, audioTestTone } from "../ipc";
+import { open } from "@tauri-apps/plugin-dialog";
+import { type AudioDevice, type AudioStatus, type PluginInfo, type Settings, audioRefresh, audioTestTone, vstRescan } from "../ipc";
 
 const KEYS = ["C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B", "Cm", "C#m", "Dm", "Ebm", "Em", "Fm", "F#m", "Gm", "G#m", "Am", "Bbm", "Bm"];
 
@@ -10,6 +11,7 @@ export class SettingsPanel {
   private devSel?: HTMLSelectElement;
   private audioDevices: AudioDevice[] = [];
   private audioStatus = document.createElement("p");
+  private vstStatus = document.createElement("p");
 
   constructor(host: HTMLElement, private get: () => Settings, private change: (p: Patch) => void) {
     this.root.className = "panel hidden";
@@ -54,6 +56,28 @@ export class SettingsPanel {
     this.audioStatus.className = "hint";
     this.root.appendChild(this.audioStatus);
 
+    this.section("Instrument (VST3)");
+    {
+      const r = this.row("");
+      const mk = (label: string, fn: () => void) => {
+        const b = document.createElement("button");
+        b.className = "btn small";
+        b.textContent = label;
+        b.onclick = fn;
+        r.appendChild(b);
+      };
+      mk("Rescan", () => void vstRescan(true));
+      mk("Add folder…", async () => {
+        const dir = await open({ directory: true, title: "Folder containing .vst3 plugins" });
+        if (typeof dir === "string" && !this.get().vst_scan_dirs.includes(dir)) {
+          this.change({ vst_scan_dirs: [...this.get().vst_scan_dirs, dir] });
+          void vstRescan(false);
+        }
+      });
+    }
+    this.vstStatus.className = "hint";
+    this.root.appendChild(this.vstStatus);
+
     const note = document.createElement("p");
     note.className = "hint";
     note.textContent = "Shortcuts: Ctrl+M compact · Ctrl+T on top · Ctrl+L clear history · Esc panic · Ctrl+, settings · Ctrl+/- font size";
@@ -91,6 +115,12 @@ export class SettingsPanel {
       const lat = a.latency_ms ? ` · ≈${a.latency_ms.toFixed(1)} ms` : "";
       this.audioStatus.textContent = `Running: ${a.device ?? ""} · ${a.sample_rate} Hz${buf}${lat}`;
     } else this.audioStatus.textContent = "Audio output is off.";
+  }
+
+  setVst(scanning: boolean, progress: string | null, plugins: PluginInfo[]) {
+    if (scanning) this.vstStatus.textContent = `Scanning${progress ? " " + progress : ""}…`;
+    else if (!plugins.length) this.vstStatus.textContent = "No VST3 instruments found. Install one, or use Add folder…";
+    else this.vstStatus.textContent = `${plugins.length} instrument${plugins.length > 1 ? "s" : ""}: ${plugins.map((p) => p.name).join(", ")}`;
   }
 
   toggle(force?: boolean) {

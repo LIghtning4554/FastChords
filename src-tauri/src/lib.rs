@@ -3,6 +3,12 @@ mod commands;
 mod midi;
 mod pipeline;
 mod settings;
+mod vst;
+
+/// Child-process entry for `chordlive --scan-vst3 <path>` (see `vst::scan`).
+pub fn scan_vst3_main(path: &str) -> i32 {
+    vst::scan::scan_main(path)
+}
 
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -22,18 +28,22 @@ macro_rules! dlog {
 pub fn run() {
     let t0 = Instant::now();
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .setup(move |app| {
             let path = app.path().app_config_dir()?.join("settings.json");
             let settings = settings::Settings::load(&path);
             let em = pipeline::Emitter::default();
             let tx = pipeline::spawn(em.clone(), (&settings).into(), t0);
+            let cache_path = app.path().app_config_dir()?.join("vst-cache.json");
+            let vst_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            vst::rescan(em.clone(), cache_path.clone(), settings.vst_scan_dirs.clone(), false, vst_busy.clone());
             let audio = audio::spawn(em.clone());
             audio.send(audio::AudioCmd::Configure(settings.audio_cfg()));
             let hub = midi::MidiHub::start(em.clone(), tx.clone(), audio.midi_slot.clone(), settings.last_device.clone(), settings.channel);
             #[cfg(debug_assertions)]
             demo(tx.clone());
-            app.manage(commands::AppState { em, tx, hub, audio, settings: Mutex::new(settings), settings_path: path, t0, startup_us: Mutex::new(None) });
+            app.manage(commands::AppState { em, tx, hub, audio, settings: Mutex::new(settings), settings_path: path, cache_path, vst_busy, t0, startup_us: Mutex::new(None) });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -44,6 +54,7 @@ pub fn run() {
             commands::inject_midi,
             commands::audio_test_tone,
             commands::audio_refresh,
+            commands::vst_rescan,
             commands::app_ready,
             commands::perf_sample,
             commands::get_flags,

@@ -17,6 +17,7 @@ export interface Settings {
   keyboard_keys: 88 | 61 | 49; theme: "dark" | "light"; font_scale: number; history_len: number;
   background: "theme" | "green" | "transparent"; always_on_top: boolean; compact: boolean;
   show_alternatives: boolean;
+  vst_scan_dirs: string[];
   audio_enabled: boolean; audio_device: string | null; audio_buffer: number; master_volume: number;
 }
 
@@ -26,13 +27,16 @@ export interface AudioStatus {
   latency_ms: number | null; error: string | null;
 }
 
+export interface PluginInfo { path: string; name: string; vendor: string; cid: string; sub_categories: string }
+
 export type AppEvent =
   | { type: "notes"; held: number[]; sustained: number[]; pedal: boolean; seq: number; t_us: number }
   | { type: "chord"; analysis: Analysis; seq: number; t_us: number }
   | { type: "status"; connected: boolean; device: string | null; error: string | null }
   | { type: "devices"; devices: string[] }
   | ({ type: "audio" } & AudioStatus)
-  | { type: "audio_devices"; devices: AudioDevice[] };
+  | { type: "audio_devices"; devices: AudioDevice[] }
+  | { type: "vst"; scanning: boolean; progress: string | null; plugins: PluginInfo[] };
 
 export interface Snapshot { settings: Settings; devices: string[]; status: AppEvent & { type: "status" } }
 
@@ -55,3 +59,4 @@ export const benchRun = (cycles: number) => invoke("bench_run", { cycles });
 export const benchReport = (text: string) => invoke("bench_report", { text });
 export const audioTestTone = () => invoke("audio_test_tone");
 export const audioRefresh = () => invoke("audio_refresh");
+export const vstRescan = (force: boolean) => invoke("vst_rescan", { force });

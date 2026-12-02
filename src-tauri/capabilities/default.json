@@ -12,6 +12,7 @@
     "core:window:allow-scale-factor",
     "core:window:allow-set-min-size",
     "core:window:allow-show",
-    "window-state:default"
+    "window-state:default",
+    "dialog:allow-open"
   ]
 }

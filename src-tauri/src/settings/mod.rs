@@ -31,6 +31,8 @@ pub struct Settings {
     pub audio_device: Option<String>,
     pub audio_buffer: u32,
     pub master_volume: f32,
+    /// Extra folders searched for .vst3 plugins
+    pub vst_scan_dirs: Vec<String>,
 }
 
 impl Default for Settings {
@@ -55,6 +57,7 @@ impl Default for Settings {
             audio_device: None,
             audio_buffer: 256,
             master_volume: 0.8,
+            vst_scan_dirs: Vec::new(),
         }
     }
 }

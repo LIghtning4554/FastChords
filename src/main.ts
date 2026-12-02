@@ -128,6 +128,9 @@ function onEvent(e: AppEvent) {
     case "audio":
       panel.setAudioStatus(e);
       break;
+    case "vst":
+      panel.setVst(e.scanning, e.progress, e.plugins);
+      break;
     case "audio_devices":
       panel.setAudioDevices(e.devices);
       break;
