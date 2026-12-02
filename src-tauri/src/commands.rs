@@ -62,6 +62,7 @@ pub fn select_device(state: State<AppState>, name: Option<String>) -> Result<(),
 
 #[tauri::command]
 pub fn panic(state: State<AppState>) {
+    crate::audio::all_notes_off(&state.audio.midi_slot);
     let _ = state.tx.send(Msg::Panic);
 }
 

@@ -239,6 +239,8 @@ pub struct Instrument {
     host: ComWrapper<HostApp>,
     edits: Consumer<(u32, f64)>,
     midi_map: Vec<u32>,
+    /// Sounding notes per channel (bitset), so all-notes-off can release them even if the plugin ignores CC123.
+    active: [u128; 16],
     bufs: [Vec<f32>; 2],
     out_channels: usize,
     max_block: usize,
@@ -392,6 +394,7 @@ impl Instrument {
                 host,
                 edits: hrx,
                 midi_map,
+                active: [0; 16],
                 bufs: [vec![0.0; max_block], vec![0.0; max_block]],
                 out_channels,
                 max_block,
@@ -401,6 +404,11 @@ impl Instrument {
                 _module: module,
             })
         }
+    }
+
+    /// Number of MIDI controllers the plugin maps to parameters (diagnostics / tests).
+    pub fn mapped_controllers(&self) -> usize {
+        self.midi_map.iter().filter(|&&id| id != NO_PARAM).count()
     }
 
     fn param(&self, ch: u8, ctrl: usize) -> Option<u32> {
@@ -422,12 +430,14 @@ impl Instrument {
             for m in msgs {
                 match *m {
                     MidiMsg::NoteOn { ch, note, vel } => {
+                        self.active[ch as usize & 15] |= 1u128 << (note & 127);
                         let mut e: Event = std::mem::zeroed();
                         e.r#type = Event_::EventTypes_::kNoteOnEvent as u16;
                         e.__field0.noteOn = NoteOnEvent { channel: ch as i16, pitch: note as i16, tuning: 0.0, velocity: vel as f32 / 127.0, length: 0, noteId: -1 };
                         self.in_events.push(e);
                     }
                     MidiMsg::NoteOff { ch, note, vel } => {
+                        self.active[ch as usize & 15] &= !(1u128 << (note & 127));
                         let mut e: Event = std::mem::zeroed();
                         e.r#type = Event_::EventTypes_::kNoteOffEvent as u16;
                         e.__field0.noteOff = NoteOffEvent { channel: ch as i16, pitch: note as i16, velocity: vel as f32 / 127.0, noteId: -1, tuning: 0.0 };
@@ -440,6 +450,18 @@ impl Instrument {
                         self.in_events.push(e);
                     }
                     MidiMsg::Cc { ch, cc, value } => {
+                        if cc == 120 || cc == 123 {
+                            // All sound/notes off: release everything we know is sounding on this channel.
+                            let bits = std::mem::take(&mut self.active[ch as usize & 15]);
+                            for note in 0..128u8 {
+                                if bits & (1u128 << note) != 0 {
+                                    let mut e: Event = std::mem::zeroed();
+                                    e.r#type = Event_::EventTypes_::kNoteOffEvent as u16;
+                                    e.__field0.noteOff = NoteOffEvent { channel: ch as i16, pitch: note as i16, velocity: 0.0, noteId: -1, tuning: 0.0 };
+                                    self.in_events.push(e);
+                                }
+                            }
+                        }
                         if let Some(id) = self.param(ch, cc as usize) {
                             self.in_params.set(id, value as f64 / 127.0);
                         }
@@ -507,11 +529,13 @@ impl Drop for Instrument {
         unsafe {
             let _ = self.processor.setProcessing(0);
             let _ = self.component.setActive(0);
-            if let Some((a, b)) = &self.conn {
+            // Tear down in the order plugins expect: disconnect, release connection points,
+            // terminate + release the controller, then terminate the component.
+            if let Some((a, b)) = self.conn.take() {
                 a.disconnect(b.as_ptr());
                 b.disconnect(a.as_ptr());
             }
-            if let Some(c) = &self.controller {
+            if let Some(c) = self.controller.take() {
                 if self.separate_controller {
                     if let Some(base) = c.cast::<IPluginBase>() {
                         base.terminate();
@@ -550,6 +574,38 @@ mod tests {
             peak = l.iter().chain(r.iter()).fold(peak, |p, s| p.max(s.abs()));
         }
         peak
+    }
+
+    #[test]
+    fn all_notes_off_silences_the_instrument() {
+        let Some((path, cid)) = find("Nekobi") else {
+            eprintln!("skipped: Nekobi not installed");
+            return;
+        };
+        let run = |release: bool| {
+            let mut inst = Instrument::load(&path, &cid, 48000.0, 512).unwrap();
+            assert!(inst.mapped_controllers() > 0, "plugin should expose MIDI CC mapping");
+            let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+            inst.process(&[MidiMsg::NoteOn { ch: 0, note: 48, vel: 100 }], &mut l, &mut r);
+            for _ in 0..40 {
+                inst.process(&[], &mut l, &mut r);
+            }
+            let sounding = l.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+            assert!(sounding > 0.005, "note holds (peak {sounding})");
+            if release {
+                inst.process(&[MidiMsg::Cc { ch: 0, cc: 123, value: 0 }], &mut l, &mut r);
+            }
+            let mut tail = 0.0f32;
+            for _ in 0..400 {
+                inst.process(&[], &mut l, &mut r);
+                tail = l.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+            }
+            tail
+        };
+        let held = run(false);
+        let released = run(true);
+        assert!(held > 0.005, "without all-notes-off the note keeps sounding ({held})");
+        assert!(released < 0.001, "CC123 must silence it ({released})");
     }
 
     #[test]

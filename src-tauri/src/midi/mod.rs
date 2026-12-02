@@ -103,6 +103,7 @@ impl MidiHub {
                 c.close();
             }
             let _ = self.tx.send(Msg::Panic); // no stuck notes after unplugging
+            crate::audio::all_notes_off(&self.audio);
             status_changed = true;
         }
         if s.conn.is_none() {

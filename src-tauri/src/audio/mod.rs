@@ -138,6 +138,19 @@ impl Tone {
     }
 }
 
+/// Silence everything: all-sound-off, all-notes-off and pedal-up on every channel.
+pub fn all_notes_off(slot: &MidiSlot) {
+    if let Ok(mut g) = slot.lock() {
+        if let Some(p) = g.as_mut() {
+            for ch in 0..16u8 {
+                let _ = p.push(MidiMsg::Cc { ch, cc: 64, value: 0 });
+                let _ = p.push(MidiMsg::Cc { ch, cc: 120, value: 0 });
+                let _ = p.push(MidiMsg::Cc { ch, cc: 123, value: 0 });
+            }
+        }
+    }
+}
+
 pub fn spawn(em: Emitter) -> AudioHandle {
     let (tx, rx) = mpsc::channel::<AudioCmd>();
     let slot: MidiSlot = Arc::new(Mutex::new(None));
@@ -218,7 +231,7 @@ pub fn spawn(em: Emitter) -> AudioHandle {
                                         let sr = stream.as_ref().map_or(48000, |s| s.1.sample_rate) as f64;
                                         match Instrument::load(std::path::Path::new(&path), &cid, sr, MAX_BLOCK) {
                                             Ok(i) => {
-                                                crate::dlog!("instrument loaded: {}", i.name);
+                                                crate::dlog!("instrument loaded: {} ({} MIDI controllers mapped)", i.name, i.mapped_controllers());
                                                 inst_name = Some(i.name.clone());
                                                 inst_error = None;
                                                 *handoff.incoming.lock().unwrap() = Some(Box::new(i));
