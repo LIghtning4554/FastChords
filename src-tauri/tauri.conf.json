@@ -11,17 +11,37 @@
   },
   "app": {
     "windows": [
-      { "label": "main", "title": "ChordLive", "width": 1100, "height": 560,
-        "minWidth": 160, "minHeight": 80, "resizable": true, "visible": true }
+      {
+        "label": "main",
+        "title": "ChordLive",
+        "width": 1100,
+        "height": 560,
+        "minWidth": 160,
+        "minHeight": 80,
+        "resizable": true,
+        "visible": false,
+        "transparent": true
+      }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost",
+      "devCsp": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost ws://127.0.0.1:1420 http://127.0.0.1:1420"
     }
   },
   "bundle": {
     "active": true,
-    "targets": ["msi", "nsis"],
-    "icon": ["icons/icon.png", "icons/icon.ico"],
-    "windows": { "webviewInstallMode": { "type": "downloadBootstrapper" } }
+    "targets": [
+      "msi",
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      }
+    }
   }
 }

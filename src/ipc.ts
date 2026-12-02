@@ -1,0 +1,40 @@
+import { Channel, invoke } from "@tauri-apps/api/core";
+
+export interface ChordTone { name: string; pc: number; label: string }
+export interface Chord {
+  name: string; root: string; quality: string; ext: string; bass: string | null;
+  root_pc: number; bass_pc: number; tones: ChordTone[]; score: number;
+}
+export interface NoteInfo { midi: number | null; pc: number; name: string }
+export interface Analysis {
+  kind: "empty" | "single" | "interval" | "chord" | "unknown";
+  best: Chord | null; alternatives: Chord[]; notes: NoteInfo[];
+}
+
+export interface Settings {
+  version: number; last_device: string | null; channel: number; sustain_counts: boolean;
+  settle_ms: number; accidentals: "auto" | "sharps" | "flats"; key: string | null;
+  keyboard_keys: 88 | 61 | 49; theme: "dark" | "light"; font_scale: number; history_len: number;
+  background: "theme" | "green" | "transparent"; always_on_top: boolean; compact: boolean;
+  show_alternatives: boolean;
+}
+
+export type AppEvent =
+  | { type: "notes"; held: number[]; sustained: number[]; pedal: boolean; seq: number; t_us: number }
+  | { type: "chord"; analysis: Analysis; seq: number; t_us: number }
+  | { type: "status"; connected: boolean; device: string | null; error: string | null }
+  | { type: "devices"; devices: string[] };
+
+export interface Snapshot { settings: Settings; devices: string[]; status: AppEvent & { type: "status" } }
+
+/** One subscription for the app's lifetime; Rust pushes every change (no polling). */
+export function subscribe(onEvent: (e: AppEvent) => void): Promise<Snapshot> {
+  const ch = new Channel<AppEvent>();
+  ch.onmessage = onEvent;
+  return invoke<Snapshot>("subscribe", { onEvent: ch });
+}
+
+export const saveSettings = (settings: Settings) => invoke("set_settings", { settings });
+export const selectDevice = (name: string | null) => invoke("select_device", { name });
+export const panic = () => invoke("panic");
+export const injectMidi = (bytes: number[]) => invoke("inject_midi", { bytes });

@@ -21,12 +21,15 @@ macro_rules! dlog {
 pub fn run() {
     let t0 = Instant::now();
     tauri::Builder::default()
+        .plugin(tauri_plugin_window_state::Builder::default().build())
         .setup(move |app| {
             let path = app.path().app_config_dir()?.join("settings.json");
             let settings = settings::Settings::load(&path);
             let em = pipeline::Emitter::default();
             let tx = pipeline::spawn(em.clone(), (&settings).into(), t0);
             let hub = midi::MidiHub::start(em.clone(), tx.clone(), settings.last_device.clone(), settings.channel);
+            #[cfg(debug_assertions)]
+            demo(tx.clone());
             app.manage(commands::AppState { em, tx, hub, settings: Mutex::new(settings), settings_path: path });
             Ok(())
         })
@@ -39,4 +42,32 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running ChordLive");
+}
+
+/// Debug-only visual self-test: CHORDLIVE_DEMO=1 plays a few chords through the real pipeline.
+#[cfg(debug_assertions)]
+fn demo(tx: std::sync::mpsc::Sender<pipeline::Msg>) {
+    use midi::parser::MidiEvent::*;
+    use std::time::Duration;
+    if std::env::var_os("CHORDLIVE_DEMO").is_none() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let send = |e| {
+            let _ = tx.send(pipeline::Msg::Midi(Instant::now(), e));
+        };
+        std::thread::sleep(Duration::from_secs(4));
+        let steps: &[(&[u8], u64)] = &[(&[55, 57, 60, 64], 3), (&[48, 52, 55, 58, 62], 3), (&[41, 60, 64, 67], 3), (&[46, 53, 60, 63, 65], 3)];
+        for (notes, hold) in steps {
+            for n in *notes {
+                send(NoteOn(*n, 90));
+                std::thread::sleep(Duration::from_millis(8)); // rolled chord
+            }
+            std::thread::sleep(Duration::from_secs(*hold));
+            for n in *notes {
+                send(NoteOff(*n));
+            }
+            std::thread::sleep(Duration::from_millis(600));
+        }
+    });
 }
