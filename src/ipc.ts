@@ -38,3 +38,9 @@ export const saveSettings = (settings: Settings) => invoke("set_settings", { set
 export const selectDevice = (name: string | null) => invoke("select_device", { name });
 export const panic = () => invoke("panic");
 export const injectMidi = (bytes: number[]) => invoke("inject_midi", { bytes });
+
+export const appReady = () => invoke("app_ready");
+export const perfSample = (t_us: number) => invoke<number>("perf_sample", { tUs: t_us });
+export const getFlags = () => invoke<{ bench: boolean; startup_ms: number | null }>("get_flags");
+export const benchRun = (cycles: number) => invoke("bench_run", { cycles });
+export const benchReport = (text: string) => invoke("bench_report", { text });

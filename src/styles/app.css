@@ -84,3 +84,6 @@ body.compact .bar, body.compact #kb-host, body.compact #hist-host, body.compact 
 body.compact #stage { padding: 0 8px; }
 body.compact .cv-hero .cv-name { font-size: calc(var(--fs) * min(70vh, 30vw)); }
 body.compact .panel { top: 8px; }
+
+.perf { position: fixed; left: 8px; bottom: 8px; margin: 0; padding: 6px 9px; background: #000c; color: #9ef; font: 11px/1.35 ui-monospace, Consolas, monospace; border-radius: 6px; z-index: 9; pointer-events: none; }
+.perf.hidden { display: none; }

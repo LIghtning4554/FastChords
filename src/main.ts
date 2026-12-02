@@ -4,8 +4,9 @@ import { ChordView } from "./components/ChordView";
 import { History } from "./components/History";
 import { Keyboard } from "./components/Keyboard";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { PerfOverlay } from "./components/PerfOverlay";
 import { StatusDot } from "./components/StatusDot";
-import { type AppEvent, type Analysis, type Settings, injectMidi, panic, saveSettings, selectDevice, subscribe } from "./ipc";
+import { type AppEvent, type Analysis, type Settings, appReady, injectMidi, panic, saveSettings, selectDevice, subscribe } from "./ipc";
 
 const FULL_MIN: [number, number] = [640, 420];
 const COMPACT_MIN: [number, number] = [160, 80];
@@ -42,6 +43,7 @@ const view = new ChordView($("#stage"), "hero");
 const kb = new Keyboard($("#kb-host"));
 const history = new History($("#hist-host"));
 const panel = new SettingsPanel($("#panel-host"), () => settings, (p) => commit(p));
+const perf = new PerfOverlay(document.body);
 const deviceSel = $<HTMLSelectElement>("#device");
 const statusText = $("#status-text");
 
@@ -107,12 +109,14 @@ function onEvent(e: AppEvent) {
       sustained = e.sustained;
       dot.pulse();
       redraw();
+      perf.mark("notes", e.t_us);
       break;
     case "chord":
       analysis = e.analysis;
       view.render(e.analysis, settings.show_alternatives);
       if (e.analysis.best) history.push(e.analysis.best);
       redraw();
+      perf.mark("chord", e.t_us);
       break;
     case "status":
       dot.set(e.connected, e.connected ? `Connected: ${e.device}` : "Disconnected");
@@ -141,6 +145,7 @@ function bind() {
       else void panic();
     } else if (ctrl && k === "m") void toggleCompact();
     else if (ctrl && k === "t") commit({ always_on_top: !settings.always_on_top });
+    else if (ctrl && ev.shiftKey && k === "p") perf.toggle();
     else if (ctrl && k === "l") history.clear();
     else if (ctrl && k === ",") panel.toggle(!panel.open);
     else if (ctrl && (k === "=" || k === "+")) commit({ font_scale: Math.min(3, +(settings.font_scale + 0.1).toFixed(2)) });
@@ -159,7 +164,13 @@ async function boot() {
   await win.setMinSize(new LogicalSize(...(settings.compact ? COMPACT_MIN : FULL_MIN)));
   await apply();
   // Window is created hidden; show after first paint to avoid a flash.
-  requestAnimationFrame(() => requestAnimationFrame(() => void win.show()));
+  requestAnimationFrame(() =>
+    requestAnimationFrame(async () => {
+      await win.show();
+      await appReady();
+      void perf.autorun(settings.settle_ms);
+    }),
+  );
 }
 
 // Debug/self-test hook (the Rust command refuses unless built in debug or CHORDLIVE_DEBUG=1).

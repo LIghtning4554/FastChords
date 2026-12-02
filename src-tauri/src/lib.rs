@@ -30,7 +30,7 @@ pub fn run() {
             let hub = midi::MidiHub::start(em.clone(), tx.clone(), settings.last_device.clone(), settings.channel);
             #[cfg(debug_assertions)]
             demo(tx.clone());
-            app.manage(commands::AppState { em, tx, hub, settings: Mutex::new(settings), settings_path: path });
+            app.manage(commands::AppState { em, tx, hub, settings: Mutex::new(settings), settings_path: path, t0, startup_us: Mutex::new(None) });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -38,7 +38,12 @@ pub fn run() {
             commands::set_settings,
             commands::select_device,
             commands::panic,
-            commands::inject_midi
+            commands::inject_midi,
+            commands::app_ready,
+            commands::perf_sample,
+            commands::get_flags,
+            commands::bench_run,
+            commands::bench_report
         ])
         .run(tauri::generate_context!())
         .expect("error while running ChordLive");

@@ -15,6 +15,8 @@ pub struct AppState {
     pub hub: MidiHub,
     pub settings: Mutex<Settings>,
     pub settings_path: PathBuf,
+    pub t0: Instant,
+    pub startup_us: Mutex<Option<u64>>,
 }
 
 #[derive(Serialize)]
@@ -68,4 +70,70 @@ pub fn inject_midi(state: State<AppState>, bytes: Vec<u8>) -> Result<(), String>
         let _ = state.tx.send(Msg::Midi(at, ev));
     }
     Ok(())
+}
+
+/// Called by the frontend once the window has been shown.
+#[tauri::command]
+pub fn app_ready(state: State<AppState>) {
+    let us = state.t0.elapsed().as_micros() as u64;
+    *state.startup_us.lock().unwrap() = Some(us);
+    crate::dlog!("startup: window shown {:.0} ms after backend start", us as f64 / 1000.0);
+}
+
+/// Latency probe: microseconds between a MIDI message's arrival (`t_us`) and now.
+#[tauri::command]
+pub fn perf_sample(state: State<AppState>, t_us: u64) -> u64 {
+    (state.t0.elapsed().as_micros() as u64).saturating_sub(t_us)
+}
+
+#[derive(Serialize)]
+pub struct Flags {
+    pub bench: bool,
+    pub startup_ms: Option<f64>,
+}
+
+#[tauri::command]
+pub fn get_flags(state: State<AppState>) -> Flags {
+    Flags {
+        bench: std::env::var_os("CHORDLIVE_BENCH").is_some(),
+        startup_ms: state.startup_us.lock().unwrap().map(|u| u as f64 / 1000.0),
+    }
+}
+
+/// Self-test: play `cycles` chords (note-ons 2 ms apart, then releases) through the real pipeline.
+/// Only in debug builds or with CHORDLIVE_DEBUG / CHORDLIVE_BENCH set.
+#[tauri::command]
+pub fn bench_run(state: State<AppState>, cycles: u32) -> Result<(), String> {
+    if !(cfg!(debug_assertions) || std::env::var_os("CHORDLIVE_DEBUG").is_some() || std::env::var_os("CHORDLIVE_BENCH").is_some()) {
+        return Err("disabled".into());
+    }
+    use crate::midi::parser::MidiEvent::*;
+    use std::time::Duration;
+    const CHORDS: [&[u8]; 6] = [&[48, 52, 55], &[45, 48, 52, 55], &[43, 47, 50, 53], &[41, 57, 60, 64], &[50, 53, 57, 60, 64], &[46, 53, 58, 62, 65]];
+    let tx = state.tx.clone();
+    std::thread::spawn(move || {
+        for i in 0..cycles as usize {
+            let c = CHORDS[i % CHORDS.len()];
+            for &n in c {
+                let _ = tx.send(Msg::Midi(Instant::now(), NoteOn(n, 90)));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            for &n in c {
+                let _ = tx.send(Msg::Midi(Instant::now(), NoteOff(n)));
+            }
+            std::thread::sleep(Duration::from_millis(70));
+        }
+    });
+    Ok(())
+}
+
+/// Benchmark result sink: prints one line to stderr / file and exits the app.
+#[tauri::command]
+pub fn bench_report(app: tauri::AppHandle, text: String) {
+    eprintln!("BENCH_RESULT {text}");
+    if let Ok(p) = std::env::var("CHORDLIVE_BENCH_OUT") {
+        let _ = std::fs::write(p, &text);
+    }
+    app.exit(0);
 }
