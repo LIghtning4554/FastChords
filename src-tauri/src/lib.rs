@@ -28,6 +28,14 @@ macro_rules! dlog {
 pub fn run() {
     let t0 = Instant::now();
     tauri::Builder::default()
+        .on_window_event(|window, event| {
+            // The plugin editor is a second window: closing the main window must end the app (and close it).
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { .. } = event {
+                    window.app_handle().exit(0);
+                }
+            }
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .setup(move |app| {

@@ -46,6 +46,9 @@ pub fn set_settings(state: State<AppState>, settings: Settings) -> Result<(), St
     let s = settings.sanitized();
     state.hub.set_channel(s.channel);
     let _ = state.tx.send(Msg::Config(EngineCfg::from(&s)));
+    if state.settings.lock().unwrap().vst_cid != s.vst_cid {
+        state.audio.send(AudioCmd::ClearGuard);
+    }
     state.audio.send(AudioCmd::Configure(s.audio_cfg()));
     s.save(&state.settings_path).map_err(|e| e.to_string())?;
     *state.settings.lock().unwrap() = s;

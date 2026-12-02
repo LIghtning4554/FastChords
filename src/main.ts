@@ -127,6 +127,7 @@ function onEvent(e: AppEvent) {
       break;
     case "audio":
       panel.setAudioStatus(e);
+      perf.setAudio(e);
       break;
     case "vst":
       panel.setVst(e.scanning, e.progress, e.plugins);

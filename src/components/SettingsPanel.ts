@@ -128,7 +128,7 @@ export class SettingsPanel {
     else if (a.running) {
       const buf = a.buffer_frames ? ` · ${a.buffer_frames} frames` : "";
       const lat = a.latency_ms ? ` · ≈${a.latency_ms.toFixed(1)} ms` : "";
-      this.audioStatus.textContent = `${a.instrument ? a.instrument + " · " : ""}${a.device ?? ""} · ${a.sample_rate} Hz${buf}${lat}`;
+      this.audioStatus.textContent = `${a.instrument ? a.instrument + " · " : ""}${a.device ?? ""} · ${a.sample_rate} Hz${buf}${lat}${a.xruns ? ` · ${a.xruns} glitches` : ""}`;
     } else this.audioStatus.textContent = "Audio output is off.";
   }
 

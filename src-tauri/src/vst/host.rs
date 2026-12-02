@@ -229,6 +229,7 @@ pub struct PluginHandle {
     pub controller: Option<ComPtr<IEditController>>,
     pub component: ComPtr<IComponent>,
     pub separate_controller: bool,
+    #[allow(dead_code)] // used by the Windows editor window
     pub name: String,
     /// Keeps the library loaded while the control side holds COM pointers.
     pub _module: Arc<Module>,

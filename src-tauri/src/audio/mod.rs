@@ -54,6 +54,8 @@ pub enum AudioCmd {
     Refresh,
     /// Log and reset the peak output level (diagnostics).
     Peak,
+    /// User picked a different instrument: forget the crash guard so it can be retried.
+    ClearGuard,
     Failed(String),
 }
 
@@ -104,6 +106,10 @@ struct Shared {
     callback_frames: AtomicU32,
     /// Peak output level since last read (f32 bits), for diagnostics.
     peak: AtomicU32,
+    /// Callbacks that took longer than the audio they produced (glitches).
+    xruns: AtomicU32,
+    /// Highest callback time / buffer time seen since the last status report, in percent.
+    load_pct: AtomicU32,
 }
 
 impl Shared {
@@ -176,6 +182,7 @@ fn retire(plugin: &SharedHandle, dir: &Path, key: &Option<(String, String)>, on_
     on_retire();
     save_state(plugin, dir, key);
     plugin.lock().unwrap().take();
+    let _ = std::fs::remove_file(dir.join("vst-active.lock"));
 }
 
 pub fn spawn(em: Emitter, state_dir: PathBuf, on_retire: Arc<dyn Fn() + Send + Sync>) -> AudioHandle {
@@ -192,12 +199,21 @@ pub fn spawn(em: Emitter, state_dir: PathBuf, on_retire: Arc<dyn Fn() + Send + S
             let mut inst_name: Option<String> = None;
             let mut inst_error: Option<String> = None;
             let mut loading = false;
+            let guard_path = state_dir.join("vst-active.lock");
+            // A leftover marker means ChordLive died while a plugin was loaded: don't auto-load it again.
+            let mut crashed_cid: Option<String> = std::fs::read_to_string(&guard_path).ok().map(|s| s.trim().to_string());
+            let _ = std::fs::remove_file(&guard_path);
+            let mut retry_at: Option<Instant> = None;
             let mut stream: Option<(Stream, Info)> = None;
             let mut cur: Option<AudioCfg> = None;
             let mut report_at: Option<Instant> = None;
             let mut last_error: Option<String> = None;
             loop {
-                let cmd = match report_at {
+                let wake = match (report_at, retry_at) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                let cmd = match wake {
                     None => match rx.recv() {
                         Ok(c) => Some(c),
                         Err(_) => return,
@@ -211,9 +227,19 @@ pub fn spawn(em: Emitter, state_dir: PathBuf, on_retire: Arc<dyn Fn() + Send + S
                 let mut announce = false;
                 match cmd {
                     None => {
-                        // Stream has been running a moment: the observed callback size is the real buffer.
-                        report_at = None;
-                        announce = true;
+                        if retry_at.map_or(false, |t| t <= Instant::now()) {
+                            // Audio device was lost / unavailable: try again (e.g. headphones plugged back in).
+                            retry_at = None;
+                            if let Some(c) = cur.clone() {
+                                if c.enabled && stream.is_none() {
+                                    let _ = tx.send(AudioCmd::Configure(c));
+                                }
+                            }
+                        } else {
+                            // Stream has been running a moment: the observed callback size is the real buffer.
+                            report_at = None;
+                            announce = true;
+                        }
                     }
                     Some(AudioCmd::Configure(cfg)) => {
                         shared.set_volume(cfg.volume);
@@ -241,6 +267,7 @@ pub fn spawn(em: Emitter, state_dir: PathBuf, on_retire: Arc<dyn Fn() + Send + S
                                 Err(e) => {
                                     crate::dlog!("audio start failed: {e}");
                                     last_error = Some(e);
+                                    retry_at = Some(Instant::now() + Duration::from_secs(2));
                                 }
                             }
                         }
@@ -255,7 +282,14 @@ pub fn spawn(em: Emitter, state_dir: PathBuf, on_retire: Arc<dyn Fn() + Send + S
                                         inst_error = None;
                                         loaded_key = None;
                                     }
+                                    Some((_, cid)) if crashed_cid.as_deref() == Some(cid.as_str()) => {
+                                        inst_error = Some("ChordLive closed unexpectedly while this plugin was loaded, so it was not reloaded. Pick it again to retry.".into());
+                                        inst_name = None;
+                                        loaded_key = None;
+                                    }
                                     Some((path, cid)) => {
+                                        let _ = std::fs::create_dir_all(&state_dir);
+                                        let _ = std::fs::write(&guard_path, &cid);
                                         loading = true;
                                         emit_status(&em, &stream, &shared, &last_error, &inst_name, &inst_error, loading);
                                         let sr = stream.as_ref().map_or(48000, |s| s.1.sample_rate) as f64;
@@ -276,6 +310,9 @@ pub fn spawn(em: Emitter, state_dir: PathBuf, on_retire: Arc<dyn Fn() + Send + S
                                             }
                                         }
                                         loading = false;
+                                        if loaded_key.is_none() {
+                                            let _ = std::fs::remove_file(&guard_path); // load failed cleanly (no crash)
+                                        }
                                     }
                                 }
                             }
@@ -287,8 +324,16 @@ pub fn spawn(em: Emitter, state_dir: PathBuf, on_retire: Arc<dyn Fn() + Send + S
                         cur = Some(cfg);
                         announce = true;
                     }
+                    Some(AudioCmd::ClearGuard) => crashed_cid = None,
                     Some(AudioCmd::Peak) => {
-                        crate::dlog!("audio peak {:.4} (midi events {})", f32::from_bits(shared.peak.swap(0, Ordering::Relaxed)), shared.midi_events.load(Ordering::Relaxed));
+                        crate::dlog!(
+                            "audio peak {:.4} (midi events {}, callback {} frames, load {}%, xruns {})",
+                            f32::from_bits(shared.peak.swap(0, Ordering::Relaxed)),
+                            shared.midi_events.load(Ordering::Relaxed),
+                            shared.callback_frames.load(Ordering::Relaxed),
+                            shared.load_pct.load(Ordering::Relaxed),
+                            shared.xruns.load(Ordering::Relaxed)
+                        );
                     }
                     Some(AudioCmd::Tone) => shared.tone_req.store(true, Ordering::Relaxed),
                     Some(AudioCmd::Refresh) => {
@@ -297,6 +342,9 @@ pub fn spawn(em: Emitter, state_dir: PathBuf, on_retire: Arc<dyn Fn() + Send + S
                     }
                     Some(AudioCmd::SaveState(reply)) => {
                         save_state(&plugin, &state_dir, &loaded_key);
+                        if reply.is_some() {
+                            let _ = std::fs::remove_file(&guard_path); // clean shutdown
+                        }
                         if let Some(r) = reply {
                             let _ = r.send(());
                         }
@@ -318,6 +366,17 @@ pub fn spawn(em: Emitter, state_dir: PathBuf, on_retire: Arc<dyn Fn() + Send + S
         })
         .expect("spawn audio thread");
     handle
+}
+
+/// Plugins (and our own mixing) can slow down badly on denormal floats; flush them to zero.
+#[inline]
+fn flush_denormals() {
+    #[cfg(target_arch = "x86_64")]
+    #[allow(deprecated)]
+    unsafe {
+        use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
+        _mm_setcsr(_mm_getcsr() | 0x8040);
+    }
 }
 
 fn emit_status(
@@ -342,6 +401,8 @@ fn emit_status(
         instrument: instrument.clone(),
         instrument_error: instrument_error.clone(),
         loading,
+        xruns: shared.xruns.load(Ordering::Relaxed),
+        cpu_load_pct: shared.load_pct.swap(0, Ordering::Relaxed),
     });
 }
 
@@ -413,6 +474,8 @@ where
         .build_output_stream::<T, _, _>(
             *config,
             move |data: &mut [T], _| {
+                let started = Instant::now();
+                flush_denormals();
                 shared.callback_frames.store((data.len() / channels) as u32, Ordering::Relaxed);
                 if shared.tone_req.swap(false, Ordering::Relaxed) {
                     tone.start(sr);
@@ -471,6 +534,13 @@ where
                 }
                 if peak > f32::from_bits(shared.peak.load(Ordering::Relaxed)) {
                     shared.peak.store(peak.to_bits(), Ordering::Relaxed);
+                }
+                let budget = frames as f32 / sr as f32;
+                let used = started.elapsed().as_secs_f32();
+                let pct = (used / budget * 100.0) as u32;
+                shared.load_pct.fetch_max(pct, Ordering::Relaxed);
+                if used > budget {
+                    shared.xruns.fetch_add(1, Ordering::Relaxed);
                 }
             },
             on_err,
