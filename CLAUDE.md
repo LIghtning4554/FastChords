@@ -9,6 +9,13 @@ Real-time MIDI chord display. Tauri 2 (Rust) + plain TypeScript/Vite. Windows 10
 - **MIDI is handled in Rust (midir).** Never Web MIDI. Rust pushes events via a Tauri `Channel`; the frontend never polls.
 - **Heavy UI frameworks are banned.** Plain TS, SVG for the keyboard.
 
+## Sound / VST3 hosting (Stage 3)
+- **VST3 only** (the SDK is MIT; VST2 can't be licensed). One instrument at a time. **Never bundle or download plugins**; offline rule still applies.
+- The audio callback (`audio/mod.rs`) is real-time: **no allocation, locks (try_lock only), logging or blocking** inside it. Plugins are loaded on the `audio-ctl` thread and handed over via `Handoff`; they are retired back to that thread and **dropped only after the control `PluginHandle` and editor window are gone** (`retire()`).
+- Plugins are probed in a **child process** (`chordlive --scan-vst3 <path>`, 10 s timeout). `vst-active.lock` is the crash guard (see `docs/VST.md`).
+- VST3 enum constants are `c_uint` on Linux but `c_int` on Windows: always cast with `as _`. Type-check Windows code from Linux with `cargo check --target x86_64-pc-windows-gnu` (needs `gcc-mingw-w64-x86-64`, `binutils-mingw-w64-x86-64`).
+- Host tests load real plugins (DISTRHO `Kars`/`Nekobi`, apt `dpf-plugins-vst3`); they serialize on `PLUGIN_LOCK` and skip if absent.
+
 ## Architecture
 - `src-tauri/chord_engine/` — pure library crate, **no Tauri/UI deps**. Stable entry points: `analyze_notes` (MIDI notes) and `analyze_pcs` (chroma; reserved for Stage 2). All changes need table tests in `tests/table.rs`.
 - `src-tauri/src/midi/` parser, note state, device watcher; `settings/` JSON config; `pipeline.rs` engine thread + debounce.

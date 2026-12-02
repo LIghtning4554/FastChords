@@ -31,6 +31,7 @@ pub enum Event {
         loading: bool,
         xruns: u32,
         cpu_load_pct: u32,
+        avg_callback_us: f32,
     },
     AudioDevices { devices: Vec<crate::audio::AudioDeviceInfo> },
     Vst { scanning: bool, progress: Option<String>, plugins: Vec<crate::vst::module::PluginInfo> },

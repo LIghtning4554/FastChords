@@ -110,6 +110,9 @@ struct Shared {
     xruns: AtomicU32,
     /// Highest callback time / buffer time seen since the last status report, in percent.
     load_pct: AtomicU32,
+    /// Total time spent inside the callback and number of callbacks (average cost = busy_ns / callbacks).
+    busy_ns: AtomicU64,
+    callbacks: AtomicU64,
 }
 
 impl Shared {
@@ -327,12 +330,14 @@ pub fn spawn(em: Emitter, state_dir: PathBuf, on_retire: Arc<dyn Fn() + Send + S
                     Some(AudioCmd::ClearGuard) => crashed_cid = None,
                     Some(AudioCmd::Peak) => {
                         crate::dlog!(
-                            "audio peak {:.4} (midi events {}, callback {} frames, load {}%, xruns {})",
+                            "audio peak {:.4} (midi events {}, callback {} frames, load {}%, xruns {}, avg callback {:.1} us over {} callbacks)",
                             f32::from_bits(shared.peak.swap(0, Ordering::Relaxed)),
                             shared.midi_events.load(Ordering::Relaxed),
                             shared.callback_frames.load(Ordering::Relaxed),
                             shared.load_pct.load(Ordering::Relaxed),
-                            shared.xruns.load(Ordering::Relaxed)
+                            shared.xruns.load(Ordering::Relaxed),
+                            shared.busy_ns.load(Ordering::Relaxed) as f64 / shared.callbacks.load(Ordering::Relaxed).max(1) as f64 / 1000.0,
+                            shared.callbacks.load(Ordering::Relaxed)
                         );
                     }
                     Some(AudioCmd::Tone) => shared.tone_req.store(true, Ordering::Relaxed),
@@ -403,6 +408,7 @@ fn emit_status(
         loading,
         xruns: shared.xruns.load(Ordering::Relaxed),
         cpu_load_pct: shared.load_pct.swap(0, Ordering::Relaxed),
+        avg_callback_us: (shared.busy_ns.load(Ordering::Relaxed) as f64 / shared.callbacks.load(Ordering::Relaxed).max(1) as f64 / 1000.0) as f32,
     });
 }
 
@@ -539,6 +545,8 @@ where
                 let used = started.elapsed().as_secs_f32();
                 let pct = (used / budget * 100.0) as u32;
                 shared.load_pct.fetch_max(pct, Ordering::Relaxed);
+                shared.busy_ns.fetch_add((used * 1e9) as u64, Ordering::Relaxed);
+                shared.callbacks.fetch_add(1, Ordering::Relaxed);
                 if used > budget {
                     shared.xruns.fetch_add(1, Ordering::Relaxed);
                 }

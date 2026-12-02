@@ -70,7 +70,7 @@ export class PerfOverlay {
       KINDS.map((k) => `${k.padEnd(12)} ${String(st[k].n).padStart(4)} ${f(st[k].p50)} ${f(st[k].p95)} ${f(st[k].p99)} ${f(st[k].max)}`).join("\n") +
       "\n(arrival→dom / next frame; includes probe call)" +
       (this.audio?.running
-        ? `\naudio: ${this.audio.sample_rate} Hz · buffer ${this.audio.buffer_frames ?? "?"} (${(this.audio.latency_ms ?? 0).toFixed(1)} ms) · CPU ${this.audio.cpu_load_pct}% · glitches ${this.audio.xruns}`
+        ? `\naudio: ${this.audio.sample_rate} Hz · buffer ${this.audio.buffer_frames ?? "?"} (${(this.audio.latency_ms ?? 0).toFixed(1)} ms) · CPU ${this.audio.cpu_load_pct}% (avg ${this.audio.avg_callback_us.toFixed(0)} µs/callback) · glitches ${this.audio.xruns}`
         : "\naudio: off");
   }
 
@@ -83,7 +83,8 @@ export class PerfOverlay {
     await benchRun(cycles);
     const t0 = performance.now();
     while (this.samples.chord_paint.length < cycles && performance.now() - t0 < 60000) await new Promise((r) => setTimeout(r, 250));
-    await new Promise((r) => setTimeout(r, 300));
-    await benchReport(JSON.stringify({ settle_ms: settleMs, startup_ms: flags.startup_ms, cycles, stats: this.stats() }));
+    await audioRefresh();
+    await new Promise((r) => setTimeout(r, 400));
+    await benchReport(JSON.stringify({ audio: this.audio, settle_ms: settleMs, startup_ms: flags.startup_ms, cycles, stats: this.stats() }));
   }
 }

@@ -44,3 +44,21 @@ work is the 1.5 s MIDI port re-listing (no hot-plug callback exists in midir/Win
 2. Headless self-test (PowerShell): `$env:CHORDLIVE_BENCH=1; $env:CHORDLIVE_BENCH_OUT="bench.json"; .\ChordLive.exe`
    → writes the JSON above and exits. Use `settle_ms` in `%APPDATA%\app.chordlive\settings.json` to compare.
 3. Idle CPU: Task Manager → Details, check `ChordLive.exe` and the `msedgewebview2.exe` children after 30 s idle.
+
+## Sound path (Stage 3: VST3 instrument + audio output)
+Measured the same way (Linux container, release build). The container has **no sound card**, so an ALSA `null` device
+was used. It is not paced like real hardware (it asks for audio as fast as the CPU allows), so only the *per-callback* cost
+is meaningful, not the CPU it burns while spinning.
+
+| item | result |
+|---|---|
+| Audio callback cost, DISTRHO Kars loaded, 128-frame buffer @ 48 kHz | ≈ 1 µs average, ≈ 0.04 % of one core at the real callback rate (375/s); 1 glitch at start-up (cold first callback) |
+| Chord name in DOM with audio + instrument active, settle 0 ms | p50 5.4 ms, p95 11.0 ms, p99 13.1 ms (Xvfb, null device spinning a core: pessimistic) |
+| Idle with audio output **off** | 0 ticks / 30 s (unchanged) |
+| Output buffer → latency | 64/128/256/512/1024 frames = 1.3/2.7/5.3/10.7/21.3 ms @ 48 kHz, plus driver latency (WASAPI shared ≈ +10 ms) |
+| Release binary | 5.9 MB on Linux (was 5.4 MB) |
+
+* MIDI reaches the instrument via a lock-free ring straight from the MIDI callback; it never waits for chord analysis.
+* With the audio output **off** the audio thread is blocked on a channel: zero cost. With it on and the instrument idle,
+  cost is one plugin `process()` call per buffer (instrument dependent).
+* Windows real-world numbers: open `Ctrl+Shift+P` while playing; it shows buffer ms, callback CPU % and glitch count.

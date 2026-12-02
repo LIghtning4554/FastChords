@@ -26,7 +26,7 @@ export interface AudioStatus {
   running: boolean; device: string | null; sample_rate: number | null; buffer_frames: number | null;
   latency_ms: number | null; error: string | null;
   instrument: string | null; instrument_error: string | null; loading: boolean;
-  xruns: number; cpu_load_pct: number;
+  xruns: number; cpu_load_pct: number; avg_callback_us: number;
 }
 
 export interface PluginInfo { path: string; name: string; vendor: string; cid: string; sub_categories: string }
