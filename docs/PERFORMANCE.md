@@ -33,7 +33,8 @@ there with `Ctrl+Shift+P` (live latency overlay) and see "Measure it yourself" b
 |---|---|
 | Startup (backend start → window shown, after first paint) | ~315–330 ms (Linux) — target < 1 s |
 | Idle CPU (30 s, window open, nothing playing) | 2 ticks / 30 s ≈ 0.07 % of one core — target ≈ 0 % |
-| Release binary | 5.4 MB (Linux). Installer size: see CI artifacts (target < ~15 MB) |
+| Release binary | 5.4 MB (Linux) |
+| Windows installers (CI build) | MSI 2.09 MiB, NSIS .exe 1.44 MiB — well under the ~15 MB target |
 
 Why idle is ~0: the engine thread blocks on `recv`; the frontend has no timers or polling; the only periodic
 work is the 1.5 s MIDI port re-listing (no hot-plug callback exists in midir/WinMM).
