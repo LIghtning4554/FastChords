@@ -1,0 +1,30 @@
+[workspace]
+members = [".", "chord_engine"]
+resolver = "2"
+
+[package]
+name = "chordlive"
+version = "0.1.0"
+description = "Real-time MIDI chord display"
+edition = "2021"
+default-run = "chordlive"
+
+[lib]
+name = "chordlive_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+chord_engine = { path = "chord_engine" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+opt-level = 3
