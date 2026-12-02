@@ -1,3 +1,4 @@
+mod audio;
 mod commands;
 mod midi;
 mod pipeline;
@@ -27,10 +28,12 @@ pub fn run() {
             let settings = settings::Settings::load(&path);
             let em = pipeline::Emitter::default();
             let tx = pipeline::spawn(em.clone(), (&settings).into(), t0);
-            let hub = midi::MidiHub::start(em.clone(), tx.clone(), settings.last_device.clone(), settings.channel);
+            let audio = audio::spawn(em.clone());
+            audio.send(audio::AudioCmd::Configure(settings.audio_cfg()));
+            let hub = midi::MidiHub::start(em.clone(), tx.clone(), audio.midi_slot.clone(), settings.last_device.clone(), settings.channel);
             #[cfg(debug_assertions)]
             demo(tx.clone());
-            app.manage(commands::AppState { em, tx, hub, settings: Mutex::new(settings), settings_path: path, t0, startup_us: Mutex::new(None) });
+            app.manage(commands::AppState { em, tx, hub, audio, settings: Mutex::new(settings), settings_path: path, t0, startup_us: Mutex::new(None) });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -39,6 +42,8 @@ pub fn run() {
             commands::select_device,
             commands::panic,
             commands::inject_midi,
+            commands::audio_test_tone,
+            commands::audio_refresh,
             commands::app_ready,
             commands::perf_sample,
             commands::get_flags,

@@ -19,6 +19,15 @@ pub enum Event {
     Chord { analysis: Analysis, seq: u64, t_us: u64 },
     Status { connected: bool, device: Option<String>, error: Option<String> },
     Devices { devices: Vec<String> },
+    Audio {
+        running: bool,
+        device: Option<String>,
+        sample_rate: Option<u32>,
+        buffer_frames: Option<u32>,
+        latency_ms: Option<f32>,
+        error: Option<String>,
+    },
+    AudioDevices { devices: Vec<crate::audio::AudioDeviceInfo> },
 }
 
 #[derive(Clone, Default)]

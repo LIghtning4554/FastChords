@@ -1,0 +1,311 @@
+//! Audio output: device list, a cpal stream on its own thread, and the MIDI→audio ring.
+//!
+//! The cpal `Stream` is `!Send`, so a dedicated thread owns it and is driven by [`AudioCmd`]s. The thread blocks on
+//! `recv`, so nothing runs while audio is disabled. The render callback never allocates or locks.
+use crate::midi::parser::MidiMsg;
+use crate::pipeline::{Emitter, Event};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedBufferSize};
+use rtrb::{Consumer, Producer, RingBuffer};
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+pub fn list_devices() -> Vec<AudioDeviceInfo> {
+    let host = cpal::default_host();
+    let default_id = host.default_output_device().and_then(|d| d.id().ok()).map(|i| i.to_string());
+    let Ok(devs) = host.output_devices() else { return Vec::new() };
+    devs.filter_map(|d| {
+        let id = d.id().ok()?.to_string();
+        let name = d.description().ok().map(|x| x.name().to_string()).unwrap_or_else(|| id.clone());
+        Some(AudioDeviceInfo { is_default: default_id.as_deref() == Some(&id), id, name })
+    })
+    .collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioCfg {
+    pub enabled: bool,
+    pub device: Option<String>,
+    pub buffer: u32,
+    pub volume: f32,
+}
+
+pub enum AudioCmd {
+    Configure(AudioCfg),
+    /// Short A4 beep to verify the output path.
+    Tone,
+    /// Re-list devices and re-send status.
+    Refresh,
+    Failed(String),
+}
+
+/// Slot the MIDI callback pushes into; `None` while the audio engine is stopped.
+pub type MidiSlot = Arc<Mutex<Option<Producer<MidiMsg>>>>;
+
+#[derive(Clone)]
+pub struct AudioHandle {
+    tx: Sender<AudioCmd>,
+    pub midi_slot: MidiSlot,
+}
+
+impl AudioHandle {
+    pub fn send(&self, c: AudioCmd) {
+        let _ = self.tx.send(c);
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    volume: AtomicU32,
+    tone_req: AtomicBool,
+    midi_events: AtomicU64,
+    callback_frames: AtomicU32,
+}
+
+impl Shared {
+    fn set_volume(&self, v: f32) {
+        self.volume.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+    fn volume(&self) -> f32 {
+        f32::from_bits(self.volume.load(Ordering::Relaxed))
+    }
+}
+
+/// Decaying sine beep. Pure so it can be unit-tested without a sound card.
+#[derive(Default)]
+pub struct Tone {
+    pub remaining: u32,
+    total: u32,
+    phase: f32,
+}
+
+impl Tone {
+    pub fn start(&mut self, sample_rate: u32) {
+        self.total = (sample_rate as f32 * 0.7) as u32;
+        self.remaining = self.total;
+        self.phase = 0.0;
+    }
+    pub fn next(&mut self, sample_rate: u32) -> f32 {
+        if self.remaining == 0 {
+            return 0.0;
+        }
+        let pos = self.total - self.remaining;
+        self.remaining -= 1;
+        let attack = (sample_rate / 200).max(1); // 5 ms
+        let env = if pos < attack { pos as f32 / attack as f32 } else { self.remaining as f32 / self.total as f32 };
+        self.phase += 440.0 / sample_rate as f32;
+        if self.phase >= 1.0 {
+            self.phase -= 1.0;
+        }
+        (self.phase * std::f32::consts::TAU).sin() * env * 0.5
+    }
+}
+
+pub fn spawn(em: Emitter) -> AudioHandle {
+    let (tx, rx) = mpsc::channel::<AudioCmd>();
+    let slot: MidiSlot = Arc::new(Mutex::new(None));
+    let handle = AudioHandle { tx: tx.clone(), midi_slot: slot.clone() };
+    std::thread::Builder::new()
+        .name("audio-ctl".into())
+        .spawn(move || {
+            let shared = Arc::new(Shared::default());
+            let mut stream: Option<(Stream, Info)> = None;
+            let mut cur: Option<AudioCfg> = None;
+            let mut report_at: Option<Instant> = None;
+            let mut last_error: Option<String> = None;
+            loop {
+                let cmd = match report_at {
+                    None => match rx.recv() {
+                        Ok(c) => Some(c),
+                        Err(_) => return,
+                    },
+                    Some(t) => match rx.recv_timeout(t.saturating_duration_since(Instant::now())) {
+                        Ok(c) => Some(c),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(_) => return,
+                    },
+                };
+                let mut announce = false;
+                match cmd {
+                    None => {
+                        // Stream has been running a moment: the observed callback size is the real buffer.
+                        report_at = None;
+                        announce = true;
+                    }
+                    Some(AudioCmd::Configure(cfg)) => {
+                        shared.set_volume(cfg.volume);
+                        let restart = match (&cur, &stream) {
+                            (Some(c), Some(_)) => c.device != cfg.device || c.buffer != cfg.buffer || !cfg.enabled,
+                            (_, None) => cfg.enabled,
+                            _ => false,
+                        };
+                        let had_stream = stream.is_some();
+                        if restart || (!cfg.enabled && had_stream) {
+                            stream = None;
+                            *slot.lock().unwrap() = None;
+                            crate::dlog!("audio stopped");
+                        }
+                        if cfg.enabled && stream.is_none() {
+                            match start(&cfg, &shared, &slot, &tx) {
+                                Ok(s) => {
+                                    last_error = None;
+                                    crate::dlog!("audio started: {} @ {} Hz", s.1.device, s.1.sample_rate);
+                                    stream = Some(s);
+                                    report_at = Some(Instant::now() + Duration::from_millis(400));
+                                }
+                                Err(e) => {
+                                    crate::dlog!("audio start failed: {e}");
+                                    last_error = Some(e);
+                                }
+                            }
+                        }
+                        cur = Some(cfg);
+                        announce = true;
+                    }
+                    Some(AudioCmd::Tone) => shared.tone_req.store(true, Ordering::Relaxed),
+                    Some(AudioCmd::Refresh) => {
+                        em.emit(Event::AudioDevices { devices: list_devices() });
+                        announce = true;
+                    }
+                    Some(AudioCmd::Failed(e)) => {
+                        // Device unplugged / stream error: stop cleanly and tell the UI.
+                        stream = None;
+                        *slot.lock().unwrap() = None;
+                        last_error = Some(e);
+                        announce = true;
+                    }
+                }
+                if announce {
+                    let frames = shared.callback_frames.load(Ordering::Relaxed);
+                    let info = stream.as_ref().map(|s| &s.1);
+                    let buffer_frames = if frames > 0 { Some(frames) } else { info.and_then(|i| i.requested_buffer) };
+                    em.emit(Event::Audio {
+                        running: stream.is_some(),
+                        device: info.map(|i| i.device.clone()),
+                        sample_rate: info.map(|i| i.sample_rate),
+                        buffer_frames,
+                        latency_ms: info.zip(buffer_frames).map(|(i, f)| f as f32 * 1000.0 / i.sample_rate as f32),
+                        error: last_error.clone(),
+                    });
+                }
+            }
+        })
+        .expect("spawn audio thread");
+    handle
+}
+
+struct Info {
+    device: String,
+    sample_rate: u32,
+    requested_buffer: Option<u32>,
+}
+
+fn start(cfg: &AudioCfg, shared: &Arc<Shared>, slot: &MidiSlot, tx: &Sender<AudioCmd>) -> Result<(Stream, Info), String> {
+    let host = cpal::default_host();
+    let device = match &cfg.device {
+        Some(id) => host
+            .output_devices()
+            .map_err(|e| e.to_string())?
+            .find(|d| d.id().map_or(false, |i| i.to_string() == *id))
+            .ok_or_else(|| "selected output device not found".to_string())?,
+        None => host.default_output_device().ok_or_else(|| "no audio output device".to_string())?,
+    };
+    let name = device.description().map(|d| d.name().to_string()).unwrap_or_default();
+    let supported = device.default_output_config().map_err(|e| e.to_string())?;
+    let mut config: StreamConfig = supported.config();
+    let mut requested = None;
+    if let SupportedBufferSize::Range { min, max } = supported.buffer_size() {
+        let f = cfg.buffer.clamp(*min, *max);
+        config.buffer_size = BufferSize::Fixed(f);
+        requested = Some(f);
+    }
+    let sr = config.sample_rate;
+    let (prod, cons) = RingBuffer::<MidiMsg>::new(1024);
+    shared.callback_frames.store(0, Ordering::Relaxed);
+    let sh = shared.clone();
+    let err_tx = tx.clone();
+    let on_err = move |e: cpal::Error| {
+        let _ = err_tx.send(AudioCmd::Failed(format!("audio device error: {e}")));
+    };
+    let stream = match supported.sample_format() {
+        SampleFormat::F32 => build::<f32>(&device, &config, sh, cons, on_err),
+        SampleFormat::I16 => build::<i16>(&device, &config, sh, cons, on_err),
+        SampleFormat::U16 => build::<u16>(&device, &config, sh, cons, on_err),
+        SampleFormat::I32 => build::<i32>(&device, &config, sh, cons, on_err),
+        f => Err(format!("unsupported sample format {f:?}")),
+    }?;
+    stream.play().map_err(|e| e.to_string())?;
+    *slot.lock().unwrap() = Some(prod);
+    Ok((stream, Info { device: name, sample_rate: sr, requested_buffer: requested }))
+}
+
+fn build<T>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    shared: Arc<Shared>,
+    mut midi: Consumer<MidiMsg>,
+    on_err: impl FnMut(cpal::Error) + Send + 'static,
+) -> Result<Stream, String>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let channels = config.channels as usize;
+    let sr = config.sample_rate;
+    let mut tone = Tone::default();
+    device
+        .build_output_stream::<T, _, _>(
+            *config,
+            move |data: &mut [T], _| {
+                shared.callback_frames.store((data.len() / channels) as u32, Ordering::Relaxed);
+                if shared.tone_req.swap(false, Ordering::Relaxed) {
+                    tone.start(sr);
+                }
+                // Milestone 3 routes these to the VST instrument; for now they are drained and counted.
+                while midi.pop().is_ok() {
+                    shared.midi_events.fetch_add(1, Ordering::Relaxed);
+                }
+                let vol = shared.volume();
+                for frame in data.chunks_mut(channels) {
+                    let s = T::from_sample(tone.next(sr) * vol);
+                    for (i, out) in frame.iter_mut().enumerate() {
+                        *out = if i < 2 { s } else { T::from_sample(0.0) };
+                    }
+                }
+            },
+            on_err,
+            None,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tone_decays_and_ends() {
+        let mut t = Tone::default();
+        assert_eq!(t.next(48000), 0.0); // silent until started
+        t.start(48000);
+        let samples: Vec<f32> = (0..48000).map(|_| t.next(48000)).collect();
+        assert!(samples.iter().any(|s| s.abs() > 0.2), "audible");
+        assert!(samples.iter().all(|s| s.abs() <= 0.5 + 1e-6), "no clipping");
+        let tail = samples[samples.len() - 100..].iter().fold(0.0f32, |a, s| a.max(s.abs()));
+        assert!(tail < 0.001 && t.remaining == 0, "ends silent");
+    }
+
+    #[test]
+    fn device_listing_does_not_panic_without_a_sound_card() {
+        let _ = list_devices();
+    }
+}

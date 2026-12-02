@@ -1,3 +1,4 @@
+use crate::audio::{AudioCmd, AudioHandle};
 use crate::midi::{parser, MidiHub};
 use crate::pipeline::{Emitter, EngineCfg, Event, Msg};
 use crate::settings::Settings;
@@ -13,6 +14,7 @@ pub struct AppState {
     pub em: Emitter,
     pub tx: Sender<Msg>,
     pub hub: MidiHub,
+    pub audio: AudioHandle,
     pub settings: Mutex<Settings>,
     pub settings_path: PathBuf,
     pub t0: Instant,
@@ -31,6 +33,7 @@ pub struct Snapshot {
 pub fn subscribe(state: State<AppState>, on_event: Channel<Event>) -> Snapshot {
     state.em.set(on_event);
     let _ = state.tx.send(Msg::Resync);
+    state.audio.send(AudioCmd::Refresh);
     let (devices, status) = state.hub.snapshot();
     Snapshot { settings: state.settings.lock().unwrap().clone(), devices, status }
 }
@@ -40,6 +43,7 @@ pub fn set_settings(state: State<AppState>, settings: Settings) -> Result<(), St
     let s = settings.sanitized();
     state.hub.set_channel(s.channel);
     let _ = state.tx.send(Msg::Config(EngineCfg::from(&s)));
+    state.audio.send(AudioCmd::Configure(s.audio_cfg()));
     s.save(&state.settings_path).map_err(|e| e.to_string())?;
     *state.settings.lock().unwrap() = s;
     Ok(())
@@ -136,4 +140,16 @@ pub fn bench_report(app: tauri::AppHandle, text: String) {
         let _ = std::fs::write(p, &text);
     }
     app.exit(0);
+}
+
+/// Play a short beep through the selected output (verifies device + volume).
+#[tauri::command]
+pub fn audio_test_tone(state: State<AppState>) {
+    state.audio.send(AudioCmd::Tone);
+}
+
+/// Re-list output devices (e.g. after plugging in headphones).
+#[tauri::command]
+pub fn audio_refresh(state: State<AppState>) {
+    state.audio.send(AudioCmd::Refresh);
 }

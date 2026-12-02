@@ -17,13 +17,22 @@ export interface Settings {
   keyboard_keys: 88 | 61 | 49; theme: "dark" | "light"; font_scale: number; history_len: number;
   background: "theme" | "green" | "transparent"; always_on_top: boolean; compact: boolean;
   show_alternatives: boolean;
+  audio_enabled: boolean; audio_device: string | null; audio_buffer: number; master_volume: number;
+}
+
+export interface AudioDevice { id: string; name: string; is_default: boolean }
+export interface AudioStatus {
+  running: boolean; device: string | null; sample_rate: number | null; buffer_frames: number | null;
+  latency_ms: number | null; error: string | null;
 }
 
 export type AppEvent =
   | { type: "notes"; held: number[]; sustained: number[]; pedal: boolean; seq: number; t_us: number }
   | { type: "chord"; analysis: Analysis; seq: number; t_us: number }
   | { type: "status"; connected: boolean; device: string | null; error: string | null }
-  | { type: "devices"; devices: string[] };
+  | { type: "devices"; devices: string[] }
+  | ({ type: "audio" } & AudioStatus)
+  | { type: "audio_devices"; devices: AudioDevice[] };
 
 export interface Snapshot { settings: Settings; devices: string[]; status: AppEvent & { type: "status" } }
 
@@ -44,3 +53,5 @@ export const perfSample = (t_us: number) => invoke<number>("perf_sample", { tUs:
 export const getFlags = () => invoke<{ bench: boolean; startup_ms: number | null }>("get_flags");
 export const benchRun = (cycles: number) => invoke("bench_run", { cycles });
 export const benchReport = (text: string) => invoke("bench_report", { text });
+export const audioTestTone = () => invoke("audio_test_tone");
+export const audioRefresh = () => invoke("audio_refresh");

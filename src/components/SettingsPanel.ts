@@ -1,4 +1,4 @@
-import type { Settings } from "../ipc";
+import { type AudioDevice, type AudioStatus, type Settings, audioRefresh, audioTestTone } from "../ipc";
 
 const KEYS = ["C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B", "Cm", "C#m", "Dm", "Ebm", "Em", "Fm", "F#m", "Gm", "G#m", "Am", "Bbm", "Bm"];
 
@@ -7,6 +7,9 @@ type Patch = Partial<Settings>;
 export class SettingsPanel {
   readonly root = document.createElement("aside");
   private refreshers: (() => void)[] = [];
+  private devSel?: HTMLSelectElement;
+  private audioDevices: AudioDevice[] = [];
+  private audioStatus = document.createElement("p");
 
   constructor(host: HTMLElement, private get: () => Settings, private change: (p: Patch) => void) {
     this.root.className = "panel hidden";
@@ -28,11 +31,66 @@ export class SettingsPanel {
     this.check("Show alternative names", (s) => s.show_alternatives, (v) => ({ show_alternatives: v }));
     this.check("Always on top", (s) => s.always_on_top, (v) => ({ always_on_top: v }));
 
+    this.section("Sound");
+    this.check("Audio output", (s) => s.audio_enabled, (v) => ({ audio_enabled: v }));
+    {
+      const r = this.row("Output device");
+      this.devSel = document.createElement("select");
+      this.devSel.onchange = () => this.change({ audio_device: this.devSel!.value || null });
+      this.devSel.onfocus = () => void audioRefresh();
+      r.appendChild(this.devSel);
+      this.refreshers.push(() => this.fillDevices());
+    }
+    this.select("Buffer size", ["64 (lowest latency)", "128", "256", "512", "1024 (safest)"], (s) => String(s.audio_buffer), (v) => ({ audio_buffer: +v }), ["64", "128", "256", "512", "1024"]);
+    this.range("Master volume (%)", 0, 100, 5, (s) => Math.round(s.master_volume * 100), (v) => ({ master_volume: v / 100 }));
+    {
+      const r = this.row("");
+      const b = document.createElement("button");
+      b.className = "btn small";
+      b.textContent = "Play test tone";
+      b.onclick = () => void audioTestTone();
+      r.appendChild(b);
+    }
+    this.audioStatus.className = "hint";
+    this.root.appendChild(this.audioStatus);
+
     const note = document.createElement("p");
     note.className = "hint";
     note.textContent = "Shortcuts: Ctrl+M compact · Ctrl+T on top · Ctrl+L clear history · Esc panic · Ctrl+, settings · Ctrl+/- font size";
     this.root.appendChild(note);
     host.appendChild(this.root);
+  }
+
+  private section(title: string) {
+    const h = document.createElement("h3");
+    h.textContent = title;
+    this.root.appendChild(h);
+  }
+
+  private fillDevices() {
+    const sel = this.devSel;
+    if (!sel) return;
+    sel.textContent = "";
+    sel.add(new Option("System default", ""));
+    for (const d of this.audioDevices) sel.add(new Option(d.name + (d.is_default ? " (default)" : ""), d.id));
+    const want = this.get().audio_device;
+    if (want && !this.audioDevices.some((d) => d.id === want)) sel.add(new Option("(unavailable device)", want));
+    sel.value = want ?? "";
+  }
+
+  setAudioDevices(devs: AudioDevice[]) {
+    this.audioDevices = devs;
+    this.fillDevices();
+  }
+
+  setAudioStatus(a: AudioStatus) {
+    this.audioStatus.classList.toggle("err", !!a.error);
+    if (a.error) this.audioStatus.textContent = a.error;
+    else if (a.running) {
+      const buf = a.buffer_frames ? ` · ${a.buffer_frames} frames` : "";
+      const lat = a.latency_ms ? ` · ≈${a.latency_ms.toFixed(1)} ms` : "";
+      this.audioStatus.textContent = `Running: ${a.device ?? ""} · ${a.sample_rate} Hz${buf}${lat}`;
+    } else this.audioStatus.textContent = "Audio output is off.";
   }
 
   toggle(force?: boolean) {

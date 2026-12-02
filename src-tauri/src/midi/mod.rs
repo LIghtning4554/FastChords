@@ -2,6 +2,7 @@
 pub mod note_state;
 pub mod parser;
 
+use crate::audio::MidiSlot;
 use crate::pipeline::{Emitter, Event, Msg};
 use midir::{MidiInput, MidiInputConnection};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -27,6 +28,7 @@ pub struct MidiHub {
     channel: Arc<AtomicU8>,
     tx: Sender<Msg>,
     em: Emitter,
+    audio: MidiSlot,
 }
 
 pub fn list_ports() -> Vec<String> {
@@ -37,13 +39,14 @@ pub fn list_ports() -> Vec<String> {
 }
 
 impl MidiHub {
-    pub fn start(em: Emitter, tx: Sender<Msg>, desired: Option<String>, channel: u8) -> MidiHub {
+    pub fn start(em: Emitter, tx: Sender<Msg>, audio: MidiSlot, desired: Option<String>, channel: u8) -> MidiHub {
         let hub = MidiHub {
             shared: Arc::new(Mutex::new(Shared { desired, ..Default::default() })),
             wake: Arc::new((Mutex::new(false), Condvar::new())),
             channel: Arc::new(AtomicU8::new(channel)),
             tx,
             em,
+            audio,
         };
         let h = hub.clone();
         std::thread::Builder::new().name("midi-watch".into()).spawn(move || h.watch()).expect("spawn midi watcher");
@@ -139,13 +142,23 @@ impl MidiHub {
             .ok_or_else(|| "device disappeared".to_string())?;
         let tx = self.tx.clone();
         let channel = self.channel.clone();
+        let audio = self.audio.clone();
         input
             .connect(
                 &port,
                 "chordlive-in",
                 move |_ts, bytes, _| {
                     let at = Instant::now();
-                    if let Some(ev) = parser::parse(bytes, channel.load(Ordering::Relaxed)) {
+                    let ch = channel.load(Ordering::Relaxed);
+                    // Sound path first: the instrument must never wait for chord analysis.
+                    if let Some(m) = parser::parse_all(bytes, ch) {
+                        if let Ok(mut slot) = audio.try_lock() {
+                            if let Some(p) = slot.as_mut() {
+                                let _ = p.push(m);
+                            }
+                        }
+                    }
+                    if let Some(ev) = parser::parse(bytes, ch) {
                         let _ = tx.send(Msg::Midi(at, ev));
                     }
                 },

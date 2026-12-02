@@ -26,6 +26,11 @@ pub struct Settings {
     pub always_on_top: bool,
     pub compact: bool,
     pub show_alternatives: bool,
+    pub audio_enabled: bool,
+    /// cpal device id; None = system default output
+    pub audio_device: Option<String>,
+    pub audio_buffer: u32,
+    pub master_volume: f32,
 }
 
 impl Default for Settings {
@@ -46,6 +51,10 @@ impl Default for Settings {
             always_on_top: false,
             compact: false,
             show_alternatives: true,
+            audio_enabled: false,
+            audio_device: None,
+            audio_buffer: 256,
+            master_volume: 0.8,
         }
     }
 }
@@ -68,6 +77,10 @@ impl Settings {
         }
         self.font_scale = self.font_scale.clamp(0.5, 3.0);
         self.history_len = self.history_len.clamp(8, 16);
+        if ![64, 128, 256, 512, 1024].contains(&self.audio_buffer) {
+            self.audio_buffer = 256;
+        }
+        self.master_volume = self.master_volume.clamp(0.0, 1.0);
         if !["dark", "light"].contains(&self.theme.as_str()) {
             self.theme = "dark".into();
         }
@@ -88,6 +101,15 @@ impl Settings {
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap())?;
         std::fs::rename(tmp, path)
+    }
+
+    pub fn audio_cfg(&self) -> crate::audio::AudioCfg {
+        crate::audio::AudioCfg {
+            enabled: self.audio_enabled,
+            device: self.audio_device.clone(),
+            buffer: self.audio_buffer,
+            volume: self.master_volume,
+        }
     }
 
     pub fn spell_options(&self) -> SpellOptions {

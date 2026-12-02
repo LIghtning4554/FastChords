@@ -87,3 +87,7 @@ body.compact .panel { top: 8px; }
 
 .perf { position: fixed; left: 8px; bottom: 8px; margin: 0; padding: 6px 9px; background: #000c; color: #9ef; font: 11px/1.35 ui-monospace, Consolas, monospace; border-radius: 6px; z-index: 9; pointer-events: none; }
 .perf.hidden { display: none; }
+
+.panel h3 { margin: 12px 0 2px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--dim); }
+.hint.err { color: #ff6b6b; }
+.row select { max-width: 190px; }

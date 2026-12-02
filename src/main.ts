@@ -125,6 +125,12 @@ function onEvent(e: AppEvent) {
     case "devices":
       renderDevices(e.devices);
       break;
+    case "audio":
+      panel.setAudioStatus(e);
+      break;
+    case "audio_devices":
+      panel.setAudioDevices(e.devices);
+      break;
   }
 }
 
