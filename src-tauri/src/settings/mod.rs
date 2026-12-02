@@ -33,6 +33,9 @@ pub struct Settings {
     pub master_volume: f32,
     /// Extra folders searched for .vst3 plugins
     pub vst_scan_dirs: Vec<String>,
+    /// Selected instrument: module path + class id
+    pub vst_path: Option<String>,
+    pub vst_cid: Option<String>,
 }
 
 impl Default for Settings {
@@ -58,6 +61,8 @@ impl Default for Settings {
             audio_buffer: 256,
             master_volume: 0.8,
             vst_scan_dirs: Vec::new(),
+            vst_path: None,
+            vst_cid: None,
         }
     }
 }
@@ -112,6 +117,7 @@ impl Settings {
             device: self.audio_device.clone(),
             buffer: self.audio_buffer,
             volume: self.master_volume,
+            instrument: self.vst_path.clone().zip(self.vst_cid.clone()),
         }
     }
 

@@ -42,7 +42,7 @@ pub fn run() {
             audio.send(audio::AudioCmd::Configure(settings.audio_cfg()));
             let hub = midi::MidiHub::start(em.clone(), tx.clone(), audio.midi_slot.clone(), settings.last_device.clone(), settings.channel);
             #[cfg(debug_assertions)]
-            demo(tx.clone());
+            demo(tx.clone(), audio.clone());
             app.manage(commands::AppState { em, tx, hub, audio, settings: Mutex::new(settings), settings_path: path, cache_path, vst_busy, t0, startup_us: Mutex::new(None) });
             Ok(())
         })
@@ -67,15 +67,21 @@ pub fn run() {
 
 /// Debug-only visual self-test: CHORDLIVE_DEMO=1 plays a few chords through the real pipeline.
 #[cfg(debug_assertions)]
-fn demo(tx: std::sync::mpsc::Sender<pipeline::Msg>) {
+fn demo(tx: std::sync::mpsc::Sender<pipeline::Msg>, audio: audio::AudioHandle) {
     use midi::parser::MidiEvent::*;
     use std::time::Duration;
     if std::env::var_os("CHORDLIVE_DEMO").is_none() {
         return;
     }
     std::thread::spawn(move || {
-        let send = |e| {
+        let send = |e: midi::parser::MidiEvent| {
+            match e {
+                NoteOn(n, v) => audio.push_midi(midi::parser::MidiMsg::NoteOn { ch: 0, note: n, vel: v }),
+                NoteOff(n) => audio.push_midi(midi::parser::MidiMsg::NoteOff { ch: 0, note: n, vel: 0 }),
+                _ => {}
+            }
             let _ = tx.send(pipeline::Msg::Midi(Instant::now(), e));
+            audio.send(audio::AudioCmd::Peak);
         };
         std::thread::sleep(Duration::from_secs(4));
         let steps: &[(&[u8], u64)] = &[(&[55, 57, 60, 64], 3), (&[48, 52, 55, 58, 62], 3), (&[41, 60, 64, 67], 3), (&[46, 53, 60, 63, 65], 3)];

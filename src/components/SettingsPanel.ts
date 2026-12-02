@@ -12,6 +12,8 @@ export class SettingsPanel {
   private audioDevices: AudioDevice[] = [];
   private audioStatus = document.createElement("p");
   private vstStatus = document.createElement("p");
+  private instSel?: HTMLSelectElement;
+  private plugins: PluginInfo[] = [];
 
   constructor(host: HTMLElement, private get: () => Settings, private change: (p: Patch) => void) {
     this.root.className = "panel hidden";
@@ -57,6 +59,16 @@ export class SettingsPanel {
     this.root.appendChild(this.audioStatus);
 
     this.section("Instrument (VST3)");
+    {
+      const r = this.row("Instrument");
+      this.instSel = document.createElement("select");
+      this.instSel.onchange = () => {
+        const p = this.plugins.find((x) => x.path + "|" + x.cid === this.instSel!.value);
+        this.change(p ? { vst_path: p.path, vst_cid: p.cid, audio_enabled: true } : { vst_path: null, vst_cid: null });
+      };
+      r.appendChild(this.instSel);
+      this.refreshers.push(() => this.fillInstruments());
+    }
     {
       const r = this.row("");
       const mk = (label: string, fn: () => void) => {
@@ -109,15 +121,30 @@ export class SettingsPanel {
 
   setAudioStatus(a: AudioStatus) {
     this.audioStatus.classList.toggle("err", !!a.error);
-    if (a.error) this.audioStatus.textContent = a.error;
+    if (a.error || a.instrument_error) this.audioStatus.textContent = a.error ?? `Instrument: ${a.instrument_error}`;
+    else if (a.loading) this.audioStatus.textContent = "Loading instrument…";
     else if (a.running) {
       const buf = a.buffer_frames ? ` · ${a.buffer_frames} frames` : "";
       const lat = a.latency_ms ? ` · ≈${a.latency_ms.toFixed(1)} ms` : "";
-      this.audioStatus.textContent = `Running: ${a.device ?? ""} · ${a.sample_rate} Hz${buf}${lat}`;
+      this.audioStatus.textContent = `${a.instrument ? a.instrument + " · " : ""}${a.device ?? ""} · ${a.sample_rate} Hz${buf}${lat}`;
     } else this.audioStatus.textContent = "Audio output is off.";
   }
 
+  private fillInstruments() {
+    const sel = this.instSel;
+    if (!sel) return;
+    sel.textContent = "";
+    sel.add(new Option("None", ""));
+    for (const p of this.plugins) sel.add(new Option(p.vendor ? `${p.name} (${p.vendor})` : p.name, p.path + "|" + p.cid));
+    const s = this.get();
+    const cur = s.vst_path && s.vst_cid ? s.vst_path + "|" + s.vst_cid : "";
+    if (cur && !this.plugins.some((p) => p.path + "|" + p.cid === cur)) sel.add(new Option("(missing plugin)", cur));
+    sel.value = cur;
+  }
+
   setVst(scanning: boolean, progress: string | null, plugins: PluginInfo[]) {
+    this.plugins = plugins;
+    this.fillInstruments();
     if (scanning) this.vstStatus.textContent = `Scanning${progress ? " " + progress : ""}…`;
     else if (!plugins.length) this.vstStatus.textContent = "No VST3 instruments found. Install one, or use Add folder…";
     else this.vstStatus.textContent = `${plugins.length} instrument${plugins.length > 1 ? "s" : ""}: ${plugins.map((p) => p.name).join(", ")}`;

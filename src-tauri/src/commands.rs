@@ -73,7 +73,11 @@ pub fn inject_midi(state: State<AppState>, bytes: Vec<u8>) -> Result<(), String>
         return Err("disabled".into());
     }
     let at = Instant::now();
-    if let Some(ev) = parser::parse(&bytes, state.settings.lock().unwrap().channel) {
+    let ch = state.settings.lock().unwrap().channel;
+    if let Some(m) = parser::parse_all(&bytes, ch) {
+        state.audio.push_midi(m);
+    }
+    if let Some(ev) = parser::parse(&bytes, ch) {
         let _ = state.tx.send(Msg::Midi(at, ev));
     }
     Ok(())

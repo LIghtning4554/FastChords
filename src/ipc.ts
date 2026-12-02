@@ -17,7 +17,7 @@ export interface Settings {
   keyboard_keys: 88 | 61 | 49; theme: "dark" | "light"; font_scale: number; history_len: number;
   background: "theme" | "green" | "transparent"; always_on_top: boolean; compact: boolean;
   show_alternatives: boolean;
-  vst_scan_dirs: string[];
+  vst_scan_dirs: string[]; vst_path: string | null; vst_cid: string | null;
   audio_enabled: boolean; audio_device: string | null; audio_buffer: number; master_volume: number;
 }
 
@@ -25,6 +25,7 @@ export interface AudioDevice { id: string; name: string; is_default: boolean }
 export interface AudioStatus {
   running: boolean; device: string | null; sample_rate: number | null; buffer_frames: number | null;
   latency_ms: number | null; error: string | null;
+  instrument: string | null; instrument_error: string | null; loading: boolean;
 }
 
 export interface PluginInfo { path: string; name: string; vendor: string; cid: string; sub_categories: string }

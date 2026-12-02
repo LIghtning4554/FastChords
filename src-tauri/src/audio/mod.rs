@@ -3,6 +3,7 @@
 //! The cpal `Stream` is `!Send`, so a dedicated thread owns it and is driven by [`AudioCmd`]s. The thread blocks on
 //! `recv`, so nothing runs while audio is disabled. The render callback never allocates or locks.
 use crate::midi::parser::MidiMsg;
+use crate::vst::host::Instrument;
 use crate::pipeline::{Emitter, Event};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedBufferSize};
@@ -38,6 +39,8 @@ pub struct AudioCfg {
     pub device: Option<String>,
     pub buffer: u32,
     pub volume: f32,
+    /// (module path, class id hex) of the selected instrument
+    pub instrument: Option<(String, String)>,
 }
 
 pub enum AudioCmd {
@@ -46,6 +49,8 @@ pub enum AudioCmd {
     Tone,
     /// Re-list devices and re-send status.
     Refresh,
+    /// Log and reset the peak output level (diagnostics).
+    Peak,
     Failed(String),
 }
 
@@ -62,7 +67,27 @@ impl AudioHandle {
     pub fn send(&self, c: AudioCmd) {
         let _ = self.tx.send(c);
     }
+
+    /// Feed a MIDI message to the sound path (same ring the MIDI callback uses). Used by self-tests.
+    pub fn push_midi(&self, m: MidiMsg) {
+        if let Ok(mut g) = self.midi_slot.lock() {
+            if let Some(p) = g.as_mut() {
+                let _ = p.push(m);
+            }
+        }
+    }
 }
+
+/// Hands instruments between the control thread and the audio callback without blocking either.
+#[derive(Default)]
+struct Handoff {
+    incoming: Mutex<Option<Box<Instrument>>>,
+    outgoing: Mutex<Option<Box<Instrument>>>,
+    unload: AtomicBool,
+}
+
+const MAX_BLOCK: usize = 4096;
+const MIDI_BATCH: usize = 512;
 
 #[derive(Default)]
 struct Shared {
@@ -70,6 +95,8 @@ struct Shared {
     tone_req: AtomicBool,
     midi_events: AtomicU64,
     callback_frames: AtomicU32,
+    /// Peak output level since last read (f32 bits), for diagnostics.
+    peak: AtomicU32,
 }
 
 impl Shared {
@@ -119,6 +146,11 @@ pub fn spawn(em: Emitter) -> AudioHandle {
         .name("audio-ctl".into())
         .spawn(move || {
             let shared = Arc::new(Shared::default());
+            let handoff = Arc::new(Handoff::default());
+            let mut loaded_key: Option<(String, String)> = None;
+            let mut inst_name: Option<String> = None;
+            let mut inst_error: Option<String> = None;
+            let mut loading = false;
             let mut stream: Option<(Stream, Info)> = None;
             let mut cur: Option<AudioCfg> = None;
             let mut report_at: Option<Instant> = None;
@@ -156,7 +188,8 @@ pub fn spawn(em: Emitter) -> AudioHandle {
                             crate::dlog!("audio stopped");
                         }
                         if cfg.enabled && stream.is_none() {
-                            match start(&cfg, &shared, &slot, &tx) {
+                            loaded_key = None; // new stream (new sample rate): instrument must be reloaded
+                            match start(&cfg, &shared, &handoff, &slot, &tx) {
                                 Ok(s) => {
                                     last_error = None;
                                     crate::dlog!("audio started: {} @ {} Hz", s.1.device, s.1.sample_rate);
@@ -169,8 +202,49 @@ pub fn spawn(em: Emitter) -> AudioHandle {
                                 }
                             }
                         }
+                        // (Re)load or unload the instrument to match the selection.
+                        if stream.is_some() {
+                            if cfg.instrument != loaded_key {
+                                match cfg.instrument.clone() {
+                                    None => {
+                                        handoff.unload.store(true, Ordering::Relaxed);
+                                        inst_name = None;
+                                        inst_error = None;
+                                        loaded_key = None;
+                                    }
+                                    Some((path, cid)) => {
+                                        loading = true;
+                                        emit_status(&em, &stream, &shared, &last_error, &inst_name, &inst_error, loading);
+                                        let sr = stream.as_ref().map_or(48000, |s| s.1.sample_rate) as f64;
+                                        match Instrument::load(std::path::Path::new(&path), &cid, sr, MAX_BLOCK) {
+                                            Ok(i) => {
+                                                crate::dlog!("instrument loaded: {}", i.name);
+                                                inst_name = Some(i.name.clone());
+                                                inst_error = None;
+                                                *handoff.incoming.lock().unwrap() = Some(Box::new(i));
+                                                loaded_key = cfg.instrument.clone();
+                                            }
+                                            Err(e) => {
+                                                crate::dlog!("instrument load failed: {e}");
+                                                inst_error = Some(e);
+                                                inst_name = None;
+                                                loaded_key = None;
+                                            }
+                                        }
+                                        loading = false;
+                                    }
+                                }
+                            }
+                        } else {
+                            inst_name = None;
+                        }
+                        // Free instruments the audio callback has retired (never drop plugins on the audio thread).
+                        handoff.outgoing.lock().unwrap().take();
                         cur = Some(cfg);
                         announce = true;
+                    }
+                    Some(AudioCmd::Peak) => {
+                        crate::dlog!("audio peak {:.4} (midi events {})", f32::from_bits(shared.peak.swap(0, Ordering::Relaxed)), shared.midi_events.load(Ordering::Relaxed));
                     }
                     Some(AudioCmd::Tone) => shared.tone_req.store(true, Ordering::Relaxed),
                     Some(AudioCmd::Refresh) => {
@@ -186,22 +260,37 @@ pub fn spawn(em: Emitter) -> AudioHandle {
                     }
                 }
                 if announce {
-                    let frames = shared.callback_frames.load(Ordering::Relaxed);
-                    let info = stream.as_ref().map(|s| &s.1);
-                    let buffer_frames = if frames > 0 { Some(frames) } else { info.and_then(|i| i.requested_buffer) };
-                    em.emit(Event::Audio {
-                        running: stream.is_some(),
-                        device: info.map(|i| i.device.clone()),
-                        sample_rate: info.map(|i| i.sample_rate),
-                        buffer_frames,
-                        latency_ms: info.zip(buffer_frames).map(|(i, f)| f as f32 * 1000.0 / i.sample_rate as f32),
-                        error: last_error.clone(),
-                    });
+                    emit_status(&em, &stream, &shared, &last_error, &inst_name, &inst_error, loading);
                 }
             }
         })
         .expect("spawn audio thread");
     handle
+}
+
+fn emit_status(
+    em: &Emitter,
+    stream: &Option<(Stream, Info)>,
+    shared: &Shared,
+    error: &Option<String>,
+    instrument: &Option<String>,
+    instrument_error: &Option<String>,
+    loading: bool,
+) {
+    let frames = shared.callback_frames.load(Ordering::Relaxed);
+    let info = stream.as_ref().map(|s| &s.1);
+    let buffer_frames = if frames > 0 { Some(frames) } else { info.and_then(|i| i.requested_buffer) };
+    em.emit(Event::Audio {
+        running: stream.is_some(),
+        device: info.map(|i| i.device.clone()),
+        sample_rate: info.map(|i| i.sample_rate),
+        buffer_frames,
+        latency_ms: info.zip(buffer_frames).map(|(i, f)| f as f32 * 1000.0 / i.sample_rate as f32),
+        error: error.clone(),
+        instrument: instrument.clone(),
+        instrument_error: instrument_error.clone(),
+        loading,
+    });
 }
 
 struct Info {
@@ -210,7 +299,7 @@ struct Info {
     requested_buffer: Option<u32>,
 }
 
-fn start(cfg: &AudioCfg, shared: &Arc<Shared>, slot: &MidiSlot, tx: &Sender<AudioCmd>) -> Result<(Stream, Info), String> {
+fn start(cfg: &AudioCfg, shared: &Arc<Shared>, handoff: &Arc<Handoff>, slot: &MidiSlot, tx: &Sender<AudioCmd>) -> Result<(Stream, Info), String> {
     let host = cpal::default_host();
     let device = match &cfg.device {
         Some(id) => host
@@ -233,15 +322,16 @@ fn start(cfg: &AudioCfg, shared: &Arc<Shared>, slot: &MidiSlot, tx: &Sender<Audi
     let (prod, cons) = RingBuffer::<MidiMsg>::new(1024);
     shared.callback_frames.store(0, Ordering::Relaxed);
     let sh = shared.clone();
+    let ho = handoff.clone();
     let err_tx = tx.clone();
     let on_err = move |e: cpal::Error| {
         let _ = err_tx.send(AudioCmd::Failed(format!("audio device error: {e}")));
     };
     let stream = match supported.sample_format() {
-        SampleFormat::F32 => build::<f32>(&device, &config, sh, cons, on_err),
-        SampleFormat::I16 => build::<i16>(&device, &config, sh, cons, on_err),
-        SampleFormat::U16 => build::<u16>(&device, &config, sh, cons, on_err),
-        SampleFormat::I32 => build::<i32>(&device, &config, sh, cons, on_err),
+        SampleFormat::F32 => build::<f32>(&device, &config, sh, ho, cons, on_err),
+        SampleFormat::I16 => build::<i16>(&device, &config, sh, ho, cons, on_err),
+        SampleFormat::U16 => build::<u16>(&device, &config, sh, ho, cons, on_err),
+        SampleFormat::I32 => build::<i32>(&device, &config, sh, ho, cons, on_err),
         f => Err(format!("unsupported sample format {f:?}")),
     }?;
     stream.play().map_err(|e| e.to_string())?;
@@ -253,6 +343,7 @@ fn build<T>(
     device: &cpal::Device,
     config: &StreamConfig,
     shared: Arc<Shared>,
+    handoff: Arc<Handoff>,
     mut midi: Consumer<MidiMsg>,
     on_err: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<Stream, String>
@@ -262,6 +353,10 @@ where
     let channels = config.channels as usize;
     let sr = config.sample_rate;
     let mut tone = Tone::default();
+    let mut inst: Option<Box<Instrument>> = None;
+    let mut msgs: Vec<MidiMsg> = Vec::with_capacity(MIDI_BATCH);
+    let mut left = vec![0.0f32; MAX_BLOCK];
+    let mut right = vec![0.0f32; MAX_BLOCK];
     device
         .build_output_stream::<T, _, _>(
             *config,
@@ -270,16 +365,60 @@ where
                 if shared.tone_req.swap(false, Ordering::Relaxed) {
                     tone.start(sr);
                 }
-                // Milestone 3 routes these to the VST instrument; for now they are drained and counted.
-                while midi.pop().is_ok() {
+                // Instrument hand-off (try_lock only: the audio thread never waits).
+                if let Ok(mut g) = handoff.incoming.try_lock() {
+                    if let Some(new) = g.take() {
+                        if let Some(old) = inst.replace(new) {
+                            if let Ok(mut o) = handoff.outgoing.try_lock() {
+                                *o = Some(old);
+                            }
+                        }
+                    }
+                }
+                if handoff.unload.swap(false, Ordering::Relaxed) {
+                    if let Some(old) = inst.take() {
+                        if let Ok(mut o) = handoff.outgoing.try_lock() {
+                            *o = Some(old);
+                        }
+                    }
+                }
+                msgs.clear();
+                while let Ok(m) = midi.pop() {
                     shared.midi_events.fetch_add(1, Ordering::Relaxed);
+                    if msgs.len() < MIDI_BATCH {
+                        msgs.push(m);
+                    }
                 }
                 let vol = shared.volume();
-                for frame in data.chunks_mut(channels) {
-                    let s = T::from_sample(tone.next(sr) * vol);
-                    for (i, out) in frame.iter_mut().enumerate() {
-                        *out = if i < 2 { s } else { T::from_sample(0.0) };
+                let frames = data.len() / channels;
+                let mut peak = 0.0f32;
+                let mut done = 0;
+                while done < frames {
+                    let n = (frames - done).min(MAX_BLOCK);
+                    match inst.as_mut() {
+                        Some(i) => i.process(if done == 0 { &msgs } else { &[] }, &mut left[..n], &mut right[..n]),
+                        None => {
+                            left[..n].fill(0.0);
+                            right[..n].fill(0.0);
+                        }
                     }
+                    for k in 0..n {
+                        let t = tone.next(sr);
+                        let (l, r) = ((left[k] + t) * vol, (right[k] + t) * vol);
+                        peak = peak.max(l.abs()).max(r.abs());
+                        let frame = &mut data[(done + k) * channels..(done + k + 1) * channels];
+                        for (c, out) in frame.iter_mut().enumerate() {
+                            *out = match c {
+                                0 => T::from_sample(l),
+                                1 => T::from_sample(r),
+                                _ => T::from_sample(0.0),
+                            };
+                        }
+                    }
+                    done += n;
+                }
+                if peak > f32::from_bits(shared.peak.load(Ordering::Relaxed)) {
+                    shared.peak.store(peak.to_bits(), Ordering::Relaxed);
                 }
             },
             on_err,

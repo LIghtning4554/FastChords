@@ -1,6 +1,8 @@
 //! VST3 instrument hosting.
 pub mod module;
+pub mod host;
 pub mod scan;
+pub mod stream;
 
 use crate::pipeline::{Emitter, Event};
 use std::path::PathBuf;
